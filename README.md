@@ -2,9 +2,9 @@
 
 **Event Horizon — Cinematic Impact**
 
-![Hardware-rendered Event Horizon animation preview](https://github.com/TrippedUp77/BlackHole_Spectacle/releases/download/v1.0.0-rc.1/BlackHole_Spectacle-Hardware-Preview.gif)
+![Hardware-rendered Event Horizon animation preview](https://github.com/TrippedUp77/BlackHole_Spectacle/releases/download/v1.0.0/BlackHole_Spectacle-Hardware-Preview.gif)
 
-[Download animated GIF](https://github.com/TrippedUp77/BlackHole_Spectacle/releases/download/v1.0.0-rc.1/BlackHole_Spectacle-Hardware-Preview.gif) | [Verified preview contact sheet](assets/preview-contact.png) | [Static thumbnail](assets/thumbnail.jpg)
+[Download animated GIF](https://github.com/TrippedUp77/BlackHole_Spectacle/releases/download/v1.0.0/BlackHole_Spectacle-Hardware-Preview.gif) | [Verified preview contact sheet](assets/preview-contact.png) | [Static thumbnail](assets/thumbnail.jpg)
 
 Actual released WebGL2 renderer on Intel Arc hardware; 273 frames, 17.06 seconds, 800 x 500. Hover charge condensed 2x in this preview only.
 
@@ -12,13 +12,13 @@ A 4K procedural black-hole wallpaper: an asymmetric luminous accretion streak, c
 
 ## Download
 
-**[Download Native DX12 (recommended, Windows x64)](https://github.com/TrippedUp77/BlackHole_Spectacle/releases/download/v1.0.0-rc.1/EventHorizon-Native-DX12-Lively.zip)**
+**[Download Native DX12 (recommended, Windows x64)](https://github.com/TrippedUp77/BlackHole_Spectacle/releases/download/v1.0.0/EventHorizon-Native-DX12-Lively.zip)**
 
-**[Download Optimized HTML/WebGL2](https://github.com/TrippedUp77/BlackHole_Spectacle/releases/download/v1.0.0-rc.1/EventHorizon-HTML-Optimized-Lively.zip)**
+**[Download Optimized HTML/WebGL2](https://github.com/TrippedUp77/BlackHole_Spectacle/releases/download/v1.0.0/EventHorizon-HTML-Optimized-Lively.zip)**
 
 [All release files, source, checksums and notices](https://github.com/TrippedUp77/BlackHole_Spectacle/releases/tag/v1.0.0-rc.1)
 
-This is a pre-release. Import the ZIP directly into [Smiley.exe](https://github.com/TrippedUp77/smiley.exe) or the appropriate Lively Wallpaper Windows installer edition. Native package metadata and ZIP integrity were checked; both renderers were tested in Smiley.exe. Actual Lively runtime testing is still outstanding. Lively's Microsoft Store edition does not support executable wallpapers. Only run native packages from sources you trust; the native executable is unsigned. Windows 11 x64 and a compatible DirectX 12 GPU are the intended native target. HTML requires hardware WebGL2 for full quality.
+Version 1.0.0 is the first stable release after owner-reported acceptance testing. Import the ZIP directly into [Smiley.exe](https://github.com/TrippedUp77/smiley.exe) or the appropriate Lively Wallpaper Windows installer edition. Native package metadata and ZIP integrity were checked; both renderers were tested in Smiley.exe. The owner reports successful acceptance testing. The independently recorded renderer and benchmark tests here were conducted in Smiley; this is not a guarantee of compatibility on every Lively installation or hardware configuration. Lively's Microsoft Store edition does not support executable wallpapers. Only run native packages from sources you trust; the native executable is unsigned. Windows 11 x64 and a compatible DirectX 12 GPU are the intended native target. HTML requires hardware WebGL2 for full quality.
 
 ## Interaction
 

@@ -15,7 +15,7 @@ Astra captured 33 corresponding 3840×2400 hardware WebGL2/DX12 reference states
 ## Owner acceptance and limitations
 
 - Verify the actual animated wallpaper on the desktop: visually inspect orbit, five-second charge, impact, rapid rays and seamless return. Confirm click/selection/right-click still work with the desktop and repeat the charge after moving the cursor out of the centre.
-- Actual Lively runtime testing remains outstanding; package metadata and ZIP contents are validated, not a universal compatibility guarantee.
+- The owner subsequently reported successful acceptance testing (December 28, 2026). Independent Lively runtime coverage was not separately instrumented; the ZIP metadata and contents are verified, not a universal compatibility guarantee.
 - Matched 4K idle renderer tests were subsequently completed in Smiley 0.4.1 RC3; see BENCHMARK.md and raw benchmarks/. Both renderers measured about 60 FPS; native reduced RAM and CPU substantially, but no GPU improvement is established. Displayed FPS was not independently measured; cinematic performance and long-run reliability remain untested.
 
-Public RC1 ships the original tested import ZIPs unchanged; additional benchmark and compatibility evidence is presented separately. The owner applied the native build in Smiley, and the isolated tests restored the original wallpaper selection. Actual Lively runtime compatibility remains unverified.
+Public v1.0.0 promotes the original tested RC1 import ZIPs unchanged; additional benchmark and compatibility evidence is presented separately. The owner applied the native build in Smiley, and the isolated tests restored the original wallpaper selection. Owner-reported acceptance is recorded separately from independently measured Smiley runtime evidence.
