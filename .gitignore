@@ -1,0 +1,7 @@
+/target/
+/tmp/
+/.cargo-cache/
+/release/
+/node_modules/
+/benchmark/
+/*.log

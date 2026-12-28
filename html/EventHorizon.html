@@ -1,0 +1,3735 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<meta name="color-scheme" content="dark">
+<title>Event Horizon — Cosmic Dust · Cinematic Impact</title>
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000000;}
+body{display:flex;align-items:center;justify-content:center;}
+#stage{position:relative;flex:0 0 auto;width:min(100vw,160vh);height:min(100vh,62.5vw);background:#000000;overflow:hidden;}
+#horizon{display:block;width:100%;height:100%;background:#000000;}
+</style>
+</head>
+<body>
+<main id="stage" aria-hidden="true"><canvas id="horizon" width="3840" height="2400"></canvas></main>
+<script>
+/* ---- src/backdrop.js ---- */
+/* EVENT HORIZON — Cosmic Dust backdrop shader.
+ * Owned by the backdrop subagent. Sets window.EHBackdrop = { vert, frag }.
+ *
+ * The shader is a pure procedural long-exposure field: swirling turbulent
+ * dust, an asymmetric silver-white crescent, a fixed bright fan on the left
+ * (its illumination mask is stationary, while the dust density under it flows
+ * counterclockwise with the ring), broken lensed arcs, a photon-ring hairline,
+ * and sparse lensed stars.
+ * It renders into a 1920x1200 FBO and is upscaled to 3840x2400 by the engine.
+ * Crisp 4K dust particles are composited afterwards by the particle module.
+ */
+(function () {
+  'use strict';
+
+  var vert = [
+    '#version 300 es',
+    'precision highp float;',
+    'void main() {',
+    '  vec2 p = vec2(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0);',
+    '  gl_Position = vec4(p, 0.0, 1.0);',
+    '}'
+  ].join('\n');
+
+  const projection=`// Forward map for particles and ribbons, inverse map for procedural density.
+// u_fx = exposure, collapse progress, expansion radius, change of winding.
+uniform vec4 u_fx;
+uniform float u_nova;
+const vec2 origin=vec2(2050.,1090.);
+const vec2 axes=vec2(518.,432.);
+vec2 turn(vec2 p,float a) {
+  float c=cos(a),s=sin(a);
+  return vec2(c*p.x-s*p.y,s*p.x+c*p.y);
+}
+vec2 localAt(vec2 p) { return turn(p-origin,-0.1)/axes; }
+vec2 designAt(vec2 q) { return origin+turn(q*axes,0.1); }
+
+// Non-homologous infall. The solution r' = A*r + B*r*r is monotone,
+// keeping the inner stream ahead of the outer ones, even at compression.
+vec2 contraction(float c) {
+  return vec2(1.-c*(1.40-0.45*c),c*(0.340*(1.-c)+0.007));
+}
+float orbitalShear(float r,float c) {
+  float wind=(2.35+10.45*c)*c/(0.37+r*sqrt(r));
+  // Wind forward through the release, then unwind towards a whole number
+  // of turns on the way out. Both halves travel counterclockwise.
+  return mix(wind,25.13274123-wind,u_fx.w);
+}
+float tide(vec2 n,float c) {
+  vec2 n2=vec2(n.x*n.x-n.y*n.y,2.*n.x*n.y);
+  vec2 n3=vec2(n2.x*n.x-n2.y*n.y,n2.x*n.y+n2.y*n.x);
+  float a=u_nova;
+  return 1.+c*(1.-0.65*c)*(0.24*turn(n2,3.7*a).y+0.12*turn(n3,6.4*a).x);
+}
+vec2 fallIn(vec2 q,float c) {
+  float r=max(length(q),0.0001);
+  vec2 k=contraction(c),n=turn(q/r,-orbitalShear(r,c));
+  return n*(r*(k.x+k.y*r)*tide(n,c));
+}
+vec2 traceBack(vec2 q,float c) {
+  float len=max(length(q),0.0001);
+  vec2 n=q/len,k=contraction(c);
+  float d=len/tide(n,c);
+  float r=2.*d/(k.x+sqrt(k.x*k.x+4.*k.y*d));
+  return r*turn(n,orbitalShear(r,c));
+}
+`;
+  var frag = [
+    '#version 300 es',
+    'precision highp float;',
+    '',
+    'uniform float u_time;',
+    'uniform vec2 u_res;',
+    'out vec4 outColor;',
+    '',
+    'const float W = 3840.0;',
+    'const float H = 2400.0;',
+    'const float TAU = 6.283185307179586;',
+    'const float PI = 3.141592653589793;',
+    'const vec2 SHADOW_C = vec2(2050.0, 1090.0);',
+    'const vec2 SHADOW_R = vec2(518.0, 432.0);',
+    'const float TILT = 0.10;',
+    'const float TORB = 86.0;',        // base period at rho = 1.1 (seconds)
+    'const float OM_MID = 6.283185307179586 * 502.0 / 86400.0;', // rigid base swirl (172.1 s period)
+    'const float TH_SHEAR = 110.0;',     // seconds; shear saturates so old patterns never alias into rings
+    '',
+    '// ---------------------------------------------------------------------------',
+    '// Deterministic noise',
+    '// ---------------------------------------------------------------------------',
+    'float hash11(float p) {',
+    '  p = fract(p * 0.1031);',
+    '  p *= p + 33.33;',
+    '  p *= p + p;',
+    '  return fract(p);',
+    '}',
+    'float hash21(vec2 p) {',
+    '  vec3 p3 = fract(vec3(p.xyx) * 0.1031);',
+    '  p3 += dot(p3, p3.yzx + 33.33);',
+    '  return fract((p3.x + p3.y) * p3.z);',
+    '}',
+    'vec2 hash22(vec2 p) {',
+    '  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));',
+    '  p3 += dot(p3, p3.yzx + 33.33);',
+    '  return fract((p3.xx + p3.yz) * p3.zy);',
+    '}',
+    'float vnoise(vec2 p) {',
+    '  vec2 i = floor(p);',
+    '  vec2 f = fract(p);',
+    '  f = f * f * (3.0 - 2.0 * f);',
+    '  float a = hash21(i);',
+    '  float b = hash21(i + vec2(1.0, 0.0));',
+    '  float c = hash21(i + vec2(0.0, 1.0));',
+    '  float d = hash21(i + vec2(1.0, 1.0));',
+    '  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);',
+    '}',
+    'float fbm3(vec2 p) {',
+    '  float s = 0.0;',
+    '  s += 0.50 * vnoise(p); p = mat2(0.80, 0.60, -0.60, 0.80) * p * 2.03 + vec2(17.1, 9.2);',
+    '  s += 0.25 * vnoise(p); p = mat2(0.80, 0.60, -0.60, 0.80) * p * 2.03 + vec2(3.7, 21.4);',
+    '  s += 0.125 * vnoise(p);',
+    '  return s / 0.875;',
+    '}',
+    'float fbm4(vec2 p) {',
+    '  float s = 0.0;',
+    '  s += 0.50 * vnoise(p); p = mat2(0.80, 0.60, -0.60, 0.80) * p * 2.03 + vec2(17.1, 9.2);',
+    '  s += 0.25 * vnoise(p); p = mat2(0.80, 0.60, -0.60, 0.80) * p * 2.03 + vec2(3.7, 21.4);',
+    '  s += 0.125 * vnoise(p); p = mat2(0.80, 0.60, -0.60, 0.80) * p * 2.03 + vec2(11.3, 5.9);',
+    '  s += 0.0625 * vnoise(p);',
+    '  return s / 0.9375;',
+    '}',
+    'float fbm2(vec2 p) {',
+    '  float s = 0.6667 * vnoise(p); p = mat2(0.80, 0.60, -0.60, 0.80) * p * 2.03 + vec2(7.3, 15.1);',
+    '  s += 0.3333 * vnoise(p);',
+    '  return s;',
+    '}',
+    'float ridge(float n, float sharp) {',
+    '  float r = clamp(1.0 - abs(2.0 * n - 1.0), 0.0, 1.0);',
+    '  return pow(r, sharp);',
+    '}',
+    '',
+    '// ---------------------------------------------------------------------------',
+    '// Scene geometry helpers',
+    '// ---------------------------------------------------------------------------',
+    'vec2 rotTilt(vec2 v) {',
+    '  float c = cos(TILT), s = sin(TILT);',
+    '  return vec2(c * v.x - s * v.y, s * v.x + c * v.y);',
+    '}',
+    'vec2 invTilt(vec2 v) {',
+    '  float c = cos(TILT), s = sin(TILT);',
+    '  return vec2(c * v.x + s * v.y, -s * v.x + c * v.y);',
+    '}',
+    'float shadowSD(vec2 p) {',
+    '  vec2 q = invTilt(p - SHADOW_C) / SHADOW_R;',
+    '  float ang = atan(q.y, q.x);',
+    '  float edge = 1.0 + 0.020 * sin(3.0 * ang + 0.7) + 0.011 * sin(5.0 * ang - 1.4) + 0.006 * sin(2.0 * ang + 2.1);',
+    '  edge += 0.030 * smoothstep(-0.10, 0.90, q.x) * (1.0 - 0.35 * abs(q.y));',
+    '  edge -= 0.012 * (1.0 - smoothstep(-0.90, 0.10, q.x));',
+    '  return length(q) / edge - 1.0;',
+    '}',
+    'float wrapPi(float a) { return a - TAU * floor((a + PI) / TAU); }',
+    'float crescentWeight(float phi) {',
+    '  float d1 = wrapPi(phi - 0.86 * PI);',
+    '  float d2 = wrapPi(phi - 0.48 * PI);',
+    '  float d3 = wrapPi(phi - 1.23 * PI);',
+    '  float mainW = exp(-(d1 * d1) / (2.0 * 0.52 * 0.52));',
+    '  float lowerW = 0.42 * exp(-(d2 * d2) / (2.0 * 0.30 * 0.30));',
+    '  float upperW = 0.26 * exp(-(d3 * d3) / (2.0 * 0.24 * 0.24));',
+    '  return clamp(mainW + lowerW + upperW, 0.0, 1.0);',
+    '}',
+    '// Broad dust envelope around the bright crescent, wider toward upper/lower left.',
+    'float crescentBroad(float phi) {',
+    '  float d1 = wrapPi(phi - 0.86 * PI);',
+    '  float d2 = wrapPi(phi - 0.52 * PI);',
+    '  float d3 = wrapPi(phi - 1.20 * PI);',
+    '  return clamp(exp(-(d1 * d1) / (2.0 * 0.60 * 0.60)) + 0.22 * exp(-(d2 * d2) / (2.0 * 0.34 * 0.34)) + 0.24 * exp(-(d3 * d3) / (2.0 * 0.33 * 0.33)), 0.0, 1.0);',
+    '}',
+    '// Differential orbital rate: inner streams orbit faster than outer streams.',
+    'float orbSpeed(float r) {',
+    '  return TAU / (TORB * pow(max(r, 0.90) / 1.1, 1.5));',
+    '}',
+    '// Phase of a wave with an integer number of cycles per day. Keeps phase exact',
+    '// and seamless at day boundaries at any uptime (avoids large-angle precision loss).',
+    'float dayPhase(float cyclesPerDay, float t) {',
+    '  float td = t - 86400.0 * floor(t / 86400.0);',
+    '  return TAU * fract(cyclesPerDay * td / 86400.0);',
+    '}',
+    'float orbitalPhase(float om, float t) {',
+    '  return dayPhase(502.0, t) + (om - OM_MID) * TH_SHEAR * tanh(t / TH_SHEAR);',
+    '}',
+    '',
+    '// Backtrace to a reference time on the same ellipse. Along a dust orbit,',
+    '// rho and phi + th are constant. Only these material coordinates carry detail.',
+    'const float FAN_STEP = 12.0;',
+    'float fanTexture(float rho, float materialAngle, float om, float epoch) {',
+    '  float angle = materialAngle - orbitalPhase(om, epoch * FAN_STEP);',
+    '  float arc = rho * wrapPi(PI - angle);',
+    '  vec2 offset = 32.0 * hash22(vec2(mod(epoch, 7200.0), 5.7));',
+    '  vec2 uv = vec2(rho * 2.05, arc * (4.1 + 2.0 * rho)) + offset;',
+    '  float curl = fbm2(uv * 0.51 + vec2(1.8, 4.7)) - 0.5;',
+    '  uv += vec2(0.80, 1.35) * curl;',
+    '  float body = fbm4(uv);',
+    '  float strands = fbm3(uv * 2.35 + vec2(7.1, 2.8));',
+    '  float folds = 0.5 + 0.5 * sin(uv.y * 4.2 + body * 5.4 + uv.x * 1.3);',
+    '  float lanes = smoothstep(0.29, 0.71, 0.76 * body + 0.24 * folds);',
+    '  float filaments = ridge(strands, 3.6) * (0.42 + 0.58 * folds);',
+    '  float grain = vnoise(vec2(rho * 124.0, arc * 108.0) + offset);',
+    '  return (0.82 * lanes + 0.46 * filaments) * (0.83 + 0.38 * grain);',
+    '}',
+    '// Seam-free polar flow coordinate. The angular coordinate uses cos/sin so the',
+    '// +/-PI seam is continuous; rf (the radius with inward drift added) supplies',
+    '// slow radial advection.',
+    'vec2 flowCoord(float a, float angScale, float radScale, float rf) {',
+    '  return vec2(cos(a), sin(a)) * angScale + vec2(rf * radScale, -rf * radScale);',
+    '}',
+    '',
+    '// ---------------------------------------------------------------------------',
+    '// Sparse distant stars, slightly lensed around the shadow.',
+    '// ---------------------------------------------------------------------------',
+    'float starField(vec2 p, vec2 local, float rho, float phi, float t) {',
+    '  // Source-plane position. Radial compression + small azimuth shift near the',
+    '  // horizon bends the star background around the apparent shadow.',
+    '  float lens = 1.0 / (rho * rho + 0.18);',
+    '  float rhoS = max(rho - 0.13 * lens, 0.6);',
+    '  float phiS = phi + 0.20 * lens;',
+    '  vec2 qS = vec2(cos(phiS), sin(phiS)) * rhoS;',
+    '  vec2 pS = SHADOW_C + rotTilt(qS * SHADOW_R);',
+    '  const float CELL = 25.0;',
+    '  vec2 g = pS / CELL;',
+    '  vec2 id = floor(g);',
+    '  vec2 f = fract(g);',
+    '  float h = hash21(id + vec2(0.37, 0.11));',
+    '  float present = step(h, 0.048);',
+    '  if (present < 0.5) return 0.0;',
+    '  vec2 h2 = hash22(id + vec2(17.0, 31.0));',
+    '  vec2 c = 0.14 + h2 * 0.72;',
+    '  vec2 d = (f - c) * CELL;',
+    '  float h3 = hash11(h * 91.7 + 3.1);',
+    '  float h4 = hash11(h * 37.3 + 11.9);',
+    '  float sigma = mix(1.35, 2.25, h3 * h3);',
+    '  float core = exp(-dot(d, d) / (2.0 * sigma * sigma));',
+    '  float glow = exp(-dot(d, d) / (2.0 * 5.5 * 5.5)) * 0.12;',
+    '  float amp = mix(0.06, 0.76, pow(h4, 3.5));',
+    '  // A few brighter stars get a very short engraved cross glint.',
+    '  float cross = 0.0;',
+    '  if (h4 > 0.86) {',
+    '    cross = exp(-abs(d.x) / 3.6) * exp(-abs(d.y) / 0.95) + exp(-abs(d.y) / 3.6) * exp(-abs(d.x) / 0.95);',
+    '    cross *= 0.22 * smoothstep(0.86, 0.98, h4);',
+    '  }',
+    '  float twCyc = floor(mix(4800.0, 15800.0, h3));',
+    '  float tw = 0.84 + 0.16 * sin(dayPhase(twCyc, t) + h4 * TAU);',
+    '  return (core + glow + cross) * amp * tw;',
+    '}',
+    '',
+    projection,
+    'float disk(vec2 p) {',
+    '  vec2 dv = p - SHADOW_C;',
+    '  vec2 local = invTilt(dv) / SHADOW_R;',
+    '  float rho = length(local);',
+    '  float phi = atan(local.y, local.x);',
+    '  float t = u_time;',
+    '',
+    '  float sd = shadowSD(p);',
+    '  if (sd < -0.006) return 0.;',
+    '  float outside = smoothstep(-0.006, 0.026, sd);',
+    '',
+    '  // Shared flow state.',
+    '  float om = orbSpeed(rho);',
+    '  // Early on, th advances at the local Keplerian rate. After a few minutes the',
+    '  // differential twist saturates smoothly (tanh) into a bounded spiral offset',
+    '  // while the whole dust field keeps rotating at OM_MID. This keeps long-running',
+    '  // sessions free of infinitely wound, aliased hairline rings. The particle',
+    '  // layer continues true Keplerian differential orbits indefinitely.',
+    '  float th = orbitalPhase(om, t);',
+    '  // Radial coordinates stay bounded for numerically clean rendering at any uptime.',
+    '  // Inward motion in the backdrop comes from bounded travelling density waves',
+    '  // (waveIn below); the GPU particle layer adds the orbiting dust streams.',
+    '  float rf = rho;',
+    '  float cw = crescentWeight(phi);',
+    '  float cb = crescentBroad(phi);',
+    '',
+    '  // Flow angle. A gentle log-spiral offset keeps the dust lanes organic.',
+    '  float aF = phi + th + 0.46 * log(max(rho, 0.98));',
+    '  vec2 dirF = vec2(cos(aF), sin(aF));',
+    '  // Rotated unit directions for nearby flow layers (avoids extra trig calls).',
+    '  vec2 dirF2 = vec2(dirF.x * 0.921061 - dirF.y * 0.389418, dirF.x * 0.389418 + dirF.y * 0.921061);',
+    '  vec2 dirF3 = vec2(dirF.x * 0.968912 + dirF.y * 0.247404, -dirF.x * 0.247404 + dirF.y * 0.968912);',
+    '  vec2 cF = dirF * 1.85 + vec2(rf * 3.35, -rf * 3.35);',
+    '',
+    '  // -------------------------------------------------------------------------',
+    '  // 1) Swirling dust clouds and fine plasma filaments (differential flow).',
+    '  // -------------------------------------------------------------------------',
+    '  float nCloud = fbm4(cF + vec2(2.7, 8.1));',
+    '  float nFine = fbm4(dirF2 * 3.35 + vec2(rf * 7.60, -rf * 7.60) + vec2(5.2, 1.4));',
+    '  float nTiny = fbm3(dirF3 * 5.80 + vec2(rf * 14.5, -rf * 14.5) + vec2(9.1, 4.3));',
+    '  // Inward-propagating density wave: phase = rho*K + omega*t, so crests travel',
+    '  // toward the horizon. Trig phases stay bounded and loop seamlessly each day.',
+    '  float waveIn = 0.5 + 0.5 * sin(rho * 9.0 + dayPhase(1800.0, t) + 1.25 * sin(2.0 * phi + 0.42 * th) + 0.55 * sin(3.0 * phi - th + rho * 2.2));',
+    '',
+    '  float rIn = smoothstep(1.035, 1.20, rho);',
+    '  float rOut = 1.0 - smoothstep(2.65, 4.05, rho);',
+    '  float discBand = rIn * rOut;',
+    '  float sideBias = 0.26 + 0.74 * pow(abs(sin(phi)), 1.4);',
+    '  float swirlAng = 0.022 + 0.84 * cb + 0.060 * sideBias;',
+    '',
+    '  // Soft dust cloud: thresholded so much of the field stays true black.',
+    '  float cloud = smoothstep(0.52, 0.80, nCloud);',
+    '  float cloudWisp = cloud * (0.50 + 0.70 * smoothstep(0.38, 0.72, nFine)) * (0.72 + 0.44 * waveIn);',
+    '  // Fine ridged filaments: stretched, curling plasma streamers.',
+    '  float fil1 = ridge(nFine, 6.0);',
+    '  float fil2 = ridge(nTiny, 4.5);',
+    '  float filMask = smoothstep(0.47, 0.57, nCloud) * (1.0 - smoothstep(0.60, 0.78, nCloud) * 0.60);',
+    '  float dustSwirl = discBand * swirlAng * (',
+    '      0.17 * cloudWisp',
+    '    + 0.37 * fil1 * filMask * (0.55 + 0.45 * cloud) * (0.78 + 0.36 * waveIn)',
+    '    + 0.11 * fil2 * filMask * fil1 * (0.78 + 0.36 * waveIn)',
+    '  );',
+    '',
+    '  // Inner turbulent wake around the rim; almost absent on the right so the',
+    '  // shadow keeps its deep black silhouette.',
+    '  float wake = exp(-pow((rho - 1.15) / 0.17, 2.0));',
+    '  float wakeW = wake * (0.018 + 0.982 * cb);',
+    '  dustSwirl += wakeW * (0.085 * cloudWisp + 0.185 * fil1 * (0.35 + 0.65 * filMask));',
+    '',
+    '  // -------------------------------------------------------------------------',
+    '  // 2) Faint outer dust lanes, mostly above and below the hole.',
+    '  // -------------------------------------------------------------------------',
+    '  float aO = phi + th * 0.86 + 0.75 * log(max(rho, 0.98));',
+    '  float rfO = rho;',
+    '  vec2 cO = flowCoord(aO, 1.12, 2.05, rfO) + vec2(6.4, 2.9);',
+    '  float nOuter = fbm2(cO);',
+    '  float nOuter2 = fbm2(flowCoord(aO + 0.3, 2.7, 5.2, rfO) + vec2(1.7, 14.2));',
+    '  float outerBand = smoothstep(1.42, 1.85, rho) * (1.0 - smoothstep(2.85, 4.10, rho));',
+    '  float outerAng = 0.10 + 0.90 * pow(abs(sin(phi)), 1.45);',
+    '  float outerDust = outerBand * outerAng * (',
+    '      0.022 * smoothstep(0.54, 0.84, nOuter)',
+    '    + 0.030 * ridge(nOuter2, 4.2) * smoothstep(0.48, 0.70, nOuter)',
+    '  );',
+    '',
+    '  // -------------------------------------------------------------------------',
+    '  // 3) Broken lensed arcs. Radial bands warp organically; the gaps rotate with',
+    '  //    the local differential flow, so arcs creep and shear instead of looping.',
+    '  // -------------------------------------------------------------------------',
+    '  float arcWarp = rho',
+    '    + 0.030 * sin(3.0 * phi + 0.7 + 0.8 * sin(rho * 1.20))',
+    '    + 0.017 * sin(5.0 * phi - 1.4 + 0.6 * sin(rho * 0.73 + 1.0))',
+    '    + 0.009 * sin(2.0 * phi + 2.1 + dayPhase(826.0, t))',
+    '    + 0.006 * sin(7.0 * phi + 0.3 + 0.4 * sin(rho * 1.9 + dayPhase(413.0, t)));',
+    '  float bp = arcWarp * 7.15;',
+    '  float bid = floor(bp);',
+    '  float bf = fract(bp);',
+    '  float bd = bf - 0.5;',
+    '  float bandCore = exp(-(bd * bd) / (0.060 * 0.060));',
+    '  float bandHalo = exp(-(bd * bd) / (0.195 * 0.195));',
+    '  float bh1 = hash11(bid * 7.31 + 2.17);',
+    '  float bh2 = hash11(bid * 3.73 + 9.41);',
+    '  float bandOn = smoothstep(0.52, 0.76, bh1);',
+    '  vec2 cGap = vec2(cos(phi + th), sin(phi + th)) * 1.38 + vec2(bid * 13.7, bid * 5.3);',
+    '  float gapN = fbm3(cGap + vec2(0.0, bid * 3.1));',
+    '  float gapN2 = vnoise(cGap * 2.13 + vec2(bid * 4.7, 11.0));',
+    '  float gapFine = vnoise(cGap * 5.30 + vec2(bid * 7.1, 2.3));',
+    '  // Organic pinch: bend each arc locally and break it into dusty stretches.',
+    '  bd += 0.075 * (gapN - 0.5);',
+    '  bandCore = exp(-(bd * bd) / (0.060 * 0.060));',
+    '  bandHalo = exp(-(bd * bd) / (0.195 * 0.195));',
+    '  float gap = smoothstep(0.545 + 0.09 * bh2, 0.715 + 0.09 * bh2, gapN + 0.12 * (gapN2 - 0.5) + 0.14 * (gapFine - 0.5));',
+    '  float arcRad = smoothstep(1.10, 1.21, rho) * (1.0 - smoothstep(2.30, 3.12, rho));',
+    '  float arcFade = 1.0 - 0.48 * smoothstep(1.75, 2.75, rho);',
+    '  float arcGain = 0.24 + 0.76 * bh2;',
+    '  float arcSide = 0.38 + 0.34 * pow(abs(sin(phi)), 1.2) + 0.44 * cb;',
+    '  // Right-side arcs break up first so they never read as clean concentric rings.',
+    '  arcSide *= 1.0 - 0.34 * smoothstep(0.02, 0.96, local.x);',
+    '  float arcDustTex = (0.50 + 0.62 * gapN2 + 0.22 * nFine) * (0.56 + 0.64 * gapFine);',
+    '  float arcs = bandCore * gap * bandOn * arcGain;',
+    '  float arcLum = arcs * arcRad * arcFade * arcSide * arcDustTex * 0.24;',
+    '  arcLum += bandHalo * gap * bandOn * arcGain * arcRad * arcFade * arcSide * 0.016;',
+    '',
+    '  // Fine dusty veil bound to stronger arcs.',
+    '  float arcVeil = bandHalo * arcRad * arcFade * arcSide * smoothstep(0.40, 0.78, gapN) * 0.018;',
+    '',
+    '  // -------------------------------------------------------------------------',
+    '  // 4) Bright asymmetric accretion crescent hugging the left rim.',
+    '  // -------------------------------------------------------------------------',
+    '  float aC = phi + th + 0.30 * log(max(rho, 0.98));',
+    '  vec2 dirC = vec2(cos(aC), sin(aC));',
+    '  vec2 dirC2 = vec2(dirC.x * 0.939373 - dirC.y * 0.342898, dirC.x * 0.342898 + dirC.y * 0.939373);',
+    '  vec2 dirC3 = vec2(dirC.x * 0.988771 + dirC.y * 0.149438, -dirC.x * 0.149438 + dirC.y * 0.988771);',
+    '  vec2 cC = dirC * 2.65 + vec2(rf * 5.40, -rf * 5.40);',
+    '  float nCr = fbm4(cC + vec2(4.1, 7.7));',
+    '  float nCrF = fbm3(dirC2 * 5.8 + vec2(rf * 13.5, -rf * 13.5) + vec2(8.8, 2.6));',
+    '  float nCrR = vnoise(dirC3 * 3.1 + vec2(rf * 9.2, -rf * 9.2) + vec2(1.9, 12.5));',
+    '',
+    '  float dR = rho - 1.0;',
+    '  float coreR = exp(-(dR - 0.072) * (dR - 0.072) / (0.058 * 0.058));',
+    '  float bodyR = exp(-(dR - 0.122) * (dR - 0.122) / (0.165 * 0.165));',
+    '  float haloR = exp(-(dR - 0.230) * (dR - 0.230) / (0.360 * 0.360));',
+    '  float ringR = exp(-(dR - 0.018) * (dR - 0.018) / (0.019 * 0.019));',
+    '',
+    '  // Turbulent brightness structure: dense bright clumps, dust lanes, fine grain.',
+    '  float cresTex = 0.30 + 0.94 * smoothstep(0.34, 0.68, nCr);',
+    '  cresTex *= 0.56 + 0.78 * nCrF;',
+    '  cresTex *= 0.74 + 0.20 * sin(phi * 7.0 + nCr * 4.0 + dayPhase(690.0, t));',
+    '  float cresLum = cw * (',
+    '      1.82 * coreR',
+    '    + 0.74 * bodyR',
+    '    + 0.14 * haloR',
+    '  ) * cresTex;',
+    '  cresLum += cw * ringR * (0.30 + 0.30 * nCrR);',
+    '',
+    '  // Thin inner rim that wraps faintly around the rest of the shadow.',
+    '  float faintRim = ringR * 0.050 + exp(-pow((rho - 1.085) / 0.095, 2.0)) * 0.016;',
+    '  faintRim *= 0.34 + 0.66 * smoothstep(0.42, 0.74, nCr) * (0.65 + 0.35 * nCrF);',
+    '',
+    '  // -------------------------------------------------------------------------',
+    '  // 5) Only the smooth light envelope is fixed in the tilted scene.',
+    '  // -------------------------------------------------------------------------',
+    '  vec2 q = local;',
+    '  float fs = (-q.x - 0.95) / 2.48;                 // 0 at rim, 1 at left needle tip',
+    '  float centerY = 0.078 + 0.040 * fs + 0.026 * sin(fs * 4.6 + 0.4);',
+    '  float halfW = 0.050 + 0.505 * pow(max(1.0 - fs, 0.0), 1.08);',
+    '  float fv = (q.y - centerY) / halfW;',
+    '  float fanMask = smoothstep(0.004, 0.045, fs) * (1.0 - smoothstep(0.80, 0.995, fs));',
+    '  float wedge = exp(-fv * fv * 1.42);',
+    '  float fanRise = 0.16 + 0.84 * pow(max(1.0 - fs, 0.0), 0.88);',
+    '  float light = wedge * fanMask * fanRise;',
+    '  float fanHalo = exp(-fv * fv * 0.74) * fanMask * (1.0 - smoothstep(0.52, 0.94, fs));',
+    '  float fanLum = 0.0;',
+    '  if (light + fanHalo > 0.00001) {',
+    '    // Overlap two advected fields to bound shear. At a handoff the same',
+    '    // field has full weight on both sides, with zero blend derivative.',
+    '    float epoch = floor(t / FAN_STEP);',
+    '    float w = smoothstep(0.0, 1.0, fract(t / FAN_STEP));',
+    '    float a = fanTexture(rho, phi + th, om, epoch);',
+    '    float b = fanTexture(rho, phi + th, om, epoch + 1.0);',
+    '    float moving = mix(a, b, w);',
+    '    // Preserve contrast during overlap. The disc detail excludes waveIn.',
+    '    moving = max(0.0, 0.50 + (moving - 0.50) * inversesqrt(1.0 - 2.0*w*(1.0-w)));',
+    '    float disc = 0.45 * cloud + 0.70 * fil1 * (0.30 + 0.70 * filMask) + 0.55 * fil2 * fil1;',
+    '    fanLum = light * (moving * (0.88 + 0.84 * disc) + 0.31 * disc);',
+    '    fanLum += fanHalo * smoothstep(0.45, 0.87, moving) * 0.028;',
+    '  }',
+    '  // Keep the fan readable: calm the broad swirl where the fan wedge cuts through it.',
+    '  dustSwirl *= 1.0 - 0.58 * clamp(wedge * fanMask, 0.0, 1.0);',
+    '',
+    '  // -------------------------------------------------------------------------',
+    '  // 6) Sparse lensed stars + subtle dusty fringe outside the main structure.',
+    '  // -------------------------------------------------------------------------',
+    '  float stars = starField(p, local, rho, phi, t);',
+    '  float starMask = smoothstep(1.06, 1.22, rho);',
+    '  stars *= starMask;',
+    '',
+    '  // -------------------------------------------------------------------------',
+    '  // 7) Assemble luminance. R=G=B so the scene stays strictly monochrome.',
+    '  // -------------------------------------------------------------------------',
+    '  float dustLum = 0.0;',
+    '  dustLum += cresLum * 0.78;',
+    '  dustLum += faintRim;',
+    '  dustLum += dustSwirl * 0.48;',
+    '  dustLum += outerDust;',
+    '  dustLum += arcLum;',
+    '  dustLum += arcVeil;',
+    '',
+    '  // Multi-scale dust grain: breaks smooth gradients into a fine granular bed.',
+    '  float gLow = vnoise(p * 0.31 + vec2(13.7 + 2.6 * sin(dayPhase(140.0, t)), 5.9 + 2.2 * cos(dayPhase(97.0, t))));',
+    '  float gHi = vnoise(p * 0.83 + vec2(29.1 + 4.0 * sin(dayPhase(310.0, t)), 17.3 + 3.3 * cos(dayPhase(233.0, t))));',
+    '  dustLum *= 0.76 + 0.30 * gLow + 0.22 * gHi;',
+    '  dustLum += (vnoise(p * 1.7 + vec2(4.0, 8.0)) - 0.5) * min(dustLum, 0.55) * 0.16;',
+    '  // The fan already carries grain in its own moving coordinates.',
+    '  float lum = dustLum + fanLum + stars * 0.92;',
+    '  lum = max(lum, 0.0) * outside;',
+    '  // Remove the faintest residue so open space stays OLED black.',
+    '  lum = max(lum - 0.0022, 0.0) * 1.012;',
+    '',
+    '  // Filmic shoulder: protects the crescent highlight while keeping deep shadows.',
+    '  float mapped = 1.0 - exp(-lum * 1.14);',
+    '  mapped = pow(mapped, 0.96);',
+    '  mapped = clamp(mapped, 0.0, 1.0);',
+    '  return mapped;',
+    '}',
+    `float bell(float x) { return exp(-x*x); }
+
+// Front and rear skins of an expanding turbulent shell. Follow a projected
+// ray to each surface, then evaluate the density in its moving coordinates.
+// Distinct velocities, inclinations and depth parallax separate the layers.
+float skin(vec2 uv,float age,float layer,float curl) {
+  float zoom=1.+layer*(0.24-0.19*exp(-1.8*age));
+  // Broad, unequal lobes on the near and far sides of the folded shell.
+  vec2 dir=uv/max(0.0001,length(uv));
+  zoom*=1.+0.095*dir.x-0.10*dir.y+0.085*sin(4.6*dir.x-3.5*dir.y+layer+0.52*age);
+  vec2 p=uv/zoom;
+  float radius=length(p);
+  if(radius>1.64) return 0.;
+  float z=layer*sqrt(max(0.003,1.0-0.79*radius*radius));
+  vec3 ray=vec3(p,z);
+  ray.yz=turn(ray.yz,(0.14+0.16*sin(0.91*age))*radius);
+  ray.xz=turn(ray.xz,0.11*sin(1.16*age+layer)*radius);
+  float x=length(ray.xy);
+  vec2 n=ray.xy/max(0.0001,x);
+  float twist=0.19*age+0.57*x+curl*6.3/(0.54+x)+0.37*ray.z;
+  twist+=0.10*sin(4.7*ray.x+2.3*ray.y+layer+1.38*age)*exp(-0.15*age);
+  vec2 v=turn(n,twist);
+  vec2 q=v*x, base=vec2(8.3,5.6)*layer;
+  float knots=fbm3(3.65*q+base+vec2(0.34*ray.z,0.19*age));
+  vec2 flow=turn(v,0.44*(knots-0.5)+0.075*sin(7.*x-1.7*age+ray.z*2.));
+  float beams=fbm3(flow*13.5+q*2.9+base+knots);
+  float plasma=fbm3(q*21.+3.4*knots+base+vec2(age*0.42,ray.z));
+  float fine=fbm3(flow*42.+q*9.7+3.9*beams+plasma);
+  float fil=ridge(fine,4.6);
+  float rays=smoothstep(0.34,0.84,0.75*beams+0.25*knots);
+  float body=(0.06+1.18*rays)*(0.23+0.77*plasma)*(0.46+1.25*fil);
+  // Thin, uneven folds travel at different radial speeds.
+  float shell=x-0.78-0.35*(knots-0.5)-0.10*(plasma-0.5)-0.045*sin(1.7*age+layer);
+  float edge=0.70*bell(shell/0.074)+0.62*bell(shell/0.015)+0.32*bell((shell+0.14)/0.025);
+  body+=edge*(0.12+rays)*(0.34+1.64*fine);
+  float dust=vnoise(q*690.+base);
+  return body*(0.6+0.8*dust)*exp(-1.19*x*x)*(1.-smoothstep(1.18,1.64,radius));
+}
+
+// A caustic has a thin white spine, a softer pair of streamers, and a
+// finite leading tip. Bend is strongest close to the collapsed horizon.
+float lance(vec2 q,float span,float width,float bend,float skew) {
+  float x=abs(q.x);
+  float lengthPx=span*(1.+skew*sign(q.x));
+  float u=x/max(1.,lengthPx);
+  if(u>=1.) return 0.;
+  float v=q.y-bend*q.x/(1.+x/175.);
+  float w=width*(1.-0.83*u)+0.93;
+  float spine=bell(v/w);
+  float split=bell((abs(v)-2.2*w)/(0.51*w+0.41));
+  return (1.-smoothstep(0.50,1.,u))*(2.75*spine+0.26*split+
+         0.47*bell(v/(w*4.9))+0.12*bell(v/(w*15.)))/(1.+0.00145*x);
+}
+
+// Stable angular strata, each scattering the front into its own narrow
+// range of directions. Length, inclination, opening and afterglow differ.
+float sheaf(float a,float count,float r,float front,float age,float width) {
+  float cell=a*count;
+  vec2 pair=hash22(vec2(mod(floor(cell),count),count*0.73));
+  float drift=0.11*sin(5.7*pair.y+0.0025*r+2.8*age);
+  float f=fract(cell);
+  float off=f-(0.20+0.60*pair.x+drift);
+  float reachPx=front*(0.45+0.82*pair.y);
+  float u=r/max(1.,reachPx);
+  float cut=(1.-smoothstep(0.78,1.,u))*smoothstep(0.,0.12,min(f,1.-f));
+  float transverse=off*r*(TAU/count);
+  float w=1.18+width*(0.36+pair.x)*(1.-0.81*min(1.,u));
+  float hair=bell(transverse/w);
+  float veil=bell(transverse/(4.8*w));
+  float head=bell((u-0.77)/0.17);
+  return (hair*(0.85+0.86*head)+0.19*veil)*cut*(0.19+1.32*pair.y*pair.y);
+}
+
+float radiation(vec2 d,float r,float t,float age) {
+  float spark=smoothstep(2.610,2.650,t);
+  float front=204.+min(age*108000.,3150.);
+  if(spark<=0. || age>1.07 || r>front*1.45) return 0.;
+  float hot=smoothstep(0.,0.012,age);
+  float decay=exp(-4.6*age)*(1.-smoothstep(0.74,1.07,age));
+  float span=front*(1.-0.16*smoothstep(0.12,0.64,age));
+  // The old disc tilt is the principal axis. Unequal polar lobes cut
+  // across that axis; their fine strands fan out with the light front.
+  float blades=lance(d,span,7.2,0.062,-0.13)
+    +0.91*lance(turn(d,1.12),span*0.79,4.9,-0.19,0.22)
+    +0.74*lance(turn(d,-0.62),span*0.64,3.6,0.16,-0.29)
+    +0.62*lance(turn(d,-1.47),span*0.47,2.3,-0.13,0.14);
+  float a=atan(d.y,d.x)/TAU+0.5;
+  float winding=0.026/(1.+r/132.)+0.024*age/(1.+r/450.);
+  float rad=a+winding;
+  float fine=1.35*sheaf(rad,29.,r,front*0.86,age,7.4)
+       +0.94*sheaf(rad+0.151,79.,r,front*0.73,age,3.4)
+       +0.65*sheaf(rad+0.328,197.,r,front*0.68,age,1.38);
+  float lobes=0.77+0.28*cos(3.*TAU*a+0.66)+0.24*cos(5.*TAU*a+0.83);
+  float needles=fine*lobes*(1.+0.44*hot)/(1.+0.0011*r);
+  return spark*decay*((0.92+0.81*hot)*blades+(0.79+1.19*hot)*needles);
+}
+
+float releaseLight(vec2 p) {
+  float t=u_nova,age=max(0.,t-2.65),spread=u_fx.z;
+  vec2 d=turn(p-origin,-0.10);
+  float radial=length(d);
+  float critical=smoothstep(1.93,2.65,t)*exp(-7.*age);
+  // At the held instant the photon ring is already broken into hot spikes.
+  float ign=smoothstep(2.61,2.65,t);
+  float nucleus=bell((radial-28.)/4.6)+0.3*bell((radial-38.)/15.);
+  float light=critical*(0.46*exp(-radial/83.)+1.5*nucleus+
+            0.52*exp(-abs(d.y)/3.4-abs(d.x)/185.)+ign*2.9*bell(radial/34.));
+  light+=radiation(d,radial,t,age);
+  if(age<=0.) return light;
+  // One short, localized peak. The primary shock outruns a slower,
+  // folded pressure shell, both well ahead of the massive particle layer.
+  float impulse=smoothstep(0.,0.009,age)*exp(-7.1*age);
+  light+=impulse*(5.7*bell(radial/(74.+184.*spread))+1.36*exp(-radial/388.));
+  vec2 tilted=d/vec2(1.,0.91);
+  float r=length(tilted);
+  vec2 n=tilted/max(0.001,r);
+  if(age<1.6) {
+    float ripple=fbm3(n*7.2+0.38*age);
+    float varR=ripple-0.5;
+    float wave=38.+3060.*(1.-exp(-3.54*age));
+    float echo=35.+2690.*(1.-exp(-1.89*age));
+    float front=r-wave*(1.+0.026*varR+0.026*n.y);
+    float second=r-echo*(1.+0.058*varR-0.063*n.x);
+    float kick=smoothstep(0.,0.014,age)*exp(-1.25*age)*(1.-smoothstep(0.99,1.6,age));
+    float caustic=1.69*bell(front/4.3)+0.48*bell(front/21.)
+        +0.37*bell((front+0.044*wave)/3.4);
+    float wake=0.86*bell(second/6.4)+0.25*bell(second/43.);
+    light+=kick*(caustic*(0.58+ripple)+wake*(1.46-ripple));
+  }
+  float alive=smoothstep(0.,0.18,age)*(1.-smoothstep(6.36,8.98,t));
+  if(alive<=0.) return light;
+  float size=34.+1600.*spread;
+  vec2 uv=tilted/size;
+  float curl=smoothstep(1.86,6.15,age);
+  float nearGas=skin(uv,age,1.,curl);
+  float farGas=skin(uv,age,-1.,curl);
+  float volume=nearGas+0.78*farGas*exp(-1.12*nearGas);
+  light+=alive*(volume*(1.06+0.60*exp(-age))+0.28*exp(-radial/(79.+122.*spread)));
+  return light;
+}
+
+void main() {
+  vec2 p=vec2(gl_FragCoord.x/u_res.x*W,(1.-gl_FragCoord.y/u_res.y)*H);
+  vec2 source=p;
+  float c=u_fx.y;
+  float rho=0.;
+  if(c>0.) {
+    vec2 q=traceBack(localAt(source),c);
+    rho=length(q);
+    source=designAt(q);
+  }
+  float value=0.;
+  if(c<=0. || rho<5.8) {
+    value=disk(source);
+    if(c>0.) {
+      // Let the transported structures stay legible as area contracts.
+      float fade=1.-smoothstep(4.82,5.8,rho);
+      float pressure=smoothstep(0.2,0.97,c);
+      value*=fade*(1.+pressure*0.52)*(1.-0.88*smoothstep(0.05,0.55,u_fx.z));
+      float veil=smoothstep(1.02,1.22,rho)*(1.-smoothstep(2.75,4.0,rho));
+      if(veil>0.) {
+        vec2 q=localAt(source);
+        float a=atan(q.y,q.x)+orbitalPhase(orbSpeed(rho),u_time);
+        vec2 v=vec2(cos(a),sin(a));
+        float plume=fbm3(2.5*v+vec2(3.7,-5.3)*rho);
+        float hair=ridge(fbm2(6.3*v+vec2(14.1,21.5)*rho+1.4*plume),4.);
+        value+=pressure*veil*(0.06+0.77*hair)*smoothstep(0.32,0.79,plume)*(1.-u_fx.z);
+      }
+      value=min(1.,value);
+    }
+  }
+  float added=0.;
+  if(u_nova>1.93) added+=releaseLight(p);
+  outColor=vec4(vec3(1.-(1.-value)*exp(-added)),1.);
+}`
+  ].join('\n');
+
+  window.EHBackdrop = { vert: vert, frag: frag, projection: projection };
+})();
+
+</script>
+<script>
+/* ---- src/particles.js ---- */
+/*
+ * EVENT HORIZON — GPU-instanced cosmic dust layer.
+ * ---------------------------------------------------------------------------
+ * window.EventHorizonParticles.create(gl, options) -> { draw(t), stats, dispose() }
+ *
+ * Full-resolution 3840 x 2400 additive particle pass. All motion is computed
+ * in the vertex shaders from u_time (seconds). No per-frame CPU math and no
+ * per-frame allocations: one point-sprite draw and one streak draw.
+ *
+ * The event horizon (tilted shadow ellipse at 2050,1090) is masked in both
+ * fragment shaders, so dust can never be seen inside the shadow.
+ */
+(function (root) {
+  'use strict';
+
+  var W = 3840.0;
+  var H = 2400.0;
+  var CX = 2050.0;
+  var CY = 1090.0;
+  var RX = 518.0;
+  var RY = 432.0;
+  var TILT = 0.10;
+  var PI = Math.PI;
+  var TAU = PI * 2;
+  var DUST_INNER_PERIOD = 86.0;   // seconds at rho = 1.1
+  var DEFAULT_DENSITY = 1.0;
+  var MIN_DENSITY = 0.18;
+  var MAX_DENSITY = 1.2;
+
+  // -------------------------------------------------------------------------
+  // Shared GLSL: scene constants, shadow mask, crescent window.
+  // -------------------------------------------------------------------------
+  var GLSL_COMMON = [
+    'const vec2 SCENE = vec2(3840.0, 2400.0);',
+    'const vec2 C = vec2(2050.0, 1090.0);',
+    'const vec2 R = vec2(518.0, 432.0);',
+    'const float TILT = 0.10;',
+    'const float TAU = 6.283185307179586;',
+    'const float PI = 3.141592653589793;',
+    'vec2 rotT(vec2 v) {',
+    '  float c = cos(TILT), s = sin(TILT);',
+    '  return vec2(c * v.x - s * v.y, s * v.x + c * v.y);',
+    '}',
+    'float wrapPi(float a) { return a - TAU * floor((a + PI) / TAU); }',
+    'float crescentWeight(float phi) {',
+    '  float d1 = wrapPi(phi - 0.86 * PI);',
+    '  float d2 = wrapPi(phi - 0.48 * PI);',
+    '  float d3 = wrapPi(phi - 1.23 * PI);',
+    '  float mainW = exp(-(d1 * d1) / (2.0 * 0.56 * 0.56));',
+    '  float lowerW = 0.45 * exp(-(d2 * d2) / (2.0 * 0.28 * 0.28));',
+    '  float upperW = 0.25 * exp(-(d3 * d3) / (2.0 * 0.24 * 0.24));',
+    '  return clamp(mainW + lowerW + upperW, 0.0, 1.0);',
+    '}',
+    '// Fixed fan illumination field on the left (same shape as the backdrop fan).',
+    '// It never moves: orbiting dust is lit only while it passes through it.',
+    'float fanField(vec2 q) {',
+    '  float fs = (-q.x - 0.95) / 2.48;',
+    '  float centerY = 0.078 + 0.040 * fs + 0.026 * sin(fs * 4.6 + 0.4);',
+    '  float halfW = 0.050 + 0.505 * pow(max(1.0 - fs, 0.0), 1.08);',
+    '  float fv = (q.y - centerY) / halfW;',
+    '  float wedge = exp(-fv * fv * 1.42);',
+    '  float fMask = smoothstep(0.004, 0.045, fs) * (1.0 - smoothstep(0.80, 0.995, fs));',
+    '  float fRise = 0.16 + 0.84 * pow(max(1.0 - fs, 0.0), 0.88);',
+    '  return wedge * fMask * fRise;',
+    '}'
+  ].join('\n');
+
+  var GLSL_SHADOW = [
+    'float shadowSD(vec2 p) {',
+    '  vec2 d = p - C;',
+    '  float cs = cos(TILT), sn = sin(TILT);',
+    '  vec2 q = vec2(cs * d.x + sn * d.y, -sn * d.x + cs * d.y) / R;',
+    '  float ang = atan(q.y, q.x);',
+    '  float edge = 1.0 + 0.020 * sin(3.0 * ang + 0.7) + 0.011 * sin(5.0 * ang - 1.4) + 0.006 * sin(2.0 * ang + 2.1);',
+    '  edge += 0.030 * smoothstep(-0.10, 0.90, q.x) * (1.0 - 0.35 * abs(q.y));',
+    '  edge -= 0.012 * (1.0 - smoothstep(-0.90, 0.10, q.x));',
+    '  return length(q) / edge - 1.0;',
+    '}'
+  ].join('\n');
+
+  // -------------------------------------------------------------------------
+  // Point sprite shaders
+  // -------------------------------------------------------------------------
+  const projection=root.EHBackdrop.projection;
+  const flight=`// Three-dimensional ejecta from the current orbital azimuth. Depth changes
+// projected speed, foreshortening and size. A particle keeps its seed and
+// remains on its live orbit beneath the displacement throughout the shot.
+vec3 flight(vec2 q,float seed,float tail) {
+  float r=max(0.001,length(q));
+  float h=fract(seed*437.43+0.173),j=fract(seed*173.22+0.31);
+  float depth=2.*j-1.;
+  float age=max(0.,u_nova-2.65);
+  float shell=mix(0.10+1.53*h,0.87+0.18*h,smoothstep(0.72,0.93,fract(seed*78.17)));
+  float radial=sqrt(max(0.045,1.-depth*depth));
+  float curl=smoothstep(1.86,6.12,age);
+  // Outbound tails lie closer to the core. As radial velocity reverses,
+  // the same particles trail on the outer side of the returning spiral.
+  float wake=0.065+0.31*exp(-1.15*age);
+  float drift=tail*(0.07+0.22*curl+0.04*depth);
+  float angle=-12.8/(0.37+r*sqrt(r))-0.24*age-5.8*curl/(0.68+shell)
+               +0.43*depth+drift;
+  vec2 n=turn(q/r,angle);
+  float lobes=sin(9.*n.x+7.*n.y+0.7*age)+0.55*sin(15.*n.y-2.7*shell+age);
+  n=turn(n,0.085*lobes+0.05*sin(17.*n.x+8.*depth+1.7*age));
+  float thrust=1.+0.09*lobes+0.115*n.x-0.087*n.y;
+  // Leading grains and denser knots leave at different radial speeds.
+  thrust*=1.+(h-0.5)*0.42*exp(-1.46*age);
+  vec3 v=vec3(n*radial,depth)*shell*thrust;
+  v.yz=turn(v.yz,0.20+0.18*sin(age*0.92));
+  float zoom=1./max(0.52,1.-0.25*u_fx.z*v.z);
+  float lengthScale=1.+tail*mix(-wake,0.22,curl);
+  return vec3(turn(v.xy*vec2(1.,0.90),0.10)*(1590.*u_fx.z*zoom*lengthScale),zoom);
+}`;
+  var POINT_VS = [
+    '#version 300 es',
+    'precision highp float;',
+    'precision highp int;',
+    'layout(location=0) in vec4 aA;',   // orbit: phi0, rho0, seed, kind (0 swirl, 1 crescent, 2 fan-lit, 3 inner) | stars: x, y, seed, kind
+    'layout(location=1) in vec4 aB;',   // sizePx, alpha, life, omegaMul (stars: twK, spikes)
+    'layout(location=2) in vec4 aC;',   // phase, drop, unused, twK (stars: twPh, spike)
+    'uniform float u_time;',
+    'uniform float u_gain;',
+    'out vec2 vCenter;',
+    'out float vPx;',
+    'out float vAlpha;',
+    'out float vSpike;',
+    'out float vKind;',
+    GLSL_COMMON,
+    projection, flight,
+    'const float T_INNER = 86.0;',
+    'const float R_INNER = 1.1;',
+    'const float ROT_K = TAU / T_INNER * pow(R_INNER, 1.5);',
+    'void main() {',
+    '  float t = max(u_time, 0.0);',
+    '  float kind = aA.w;',
+    '  float seed = aA.z;',
+    '  vec2 pos = vec2(0.0);',
+    '  float sizePx = 1.4;',
+    '  float alpha = 0.0;',
+    '  float spike = 0.0;',
+    '  if (kind < 0.5) {',
+    '    // Swirling disc dust: differential orbit with slow inward drift.',
+    '    float phi0 = aA.x;',
+    '    float r0 = max(aA.y, 1.09);',
+    '    float life = max(aB.z, 1.0);',
+    '    float twK = aC.w;',
+    '    float age = fract(t / life + aC.x);',
+    '    float env = smoothstep(0.0, 0.10, age) * (1.0 - smoothstep(0.86, 1.0, age));',
+    '    float drop = clamp(aC.y, 0.0, max(0.0, r0 - 1.06));',
+    '    float r = max(r0 - drop * age, 1.055);',
+    '    float K = ROT_K * aC.z * life;',
+    '    float travel = (drop > 0.0002)',
+    '      ? K * (2.0 / drop) * (inversesqrt(r) - inversesqrt(r0))',
+    '      : K * age * inversesqrt(r0);',
+    '    float phi = phi0 - travel;',
+    '    phi += 0.030 * sin(3.0 * phi0 + seed * 17.0 + t * 0.034)',
+    '         + 0.014 * sin(5.0 * phi0 - seed * 31.0 - t * 0.049);',
+    '    r += 0.017 * sin(4.0 * phi0 + seed * 23.0 - t * 0.043)',
+    '       + 0.008 * sin(7.0 * phi0 + seed * 11.0 + t * 0.058);',
+    '    r = max(r, 1.035);',
+    '    vec2 local = r * vec2(cos(phi), sin(phi));',
+    '    pos = C + rotT(local * R);',
+    '    float cw = crescentWeight(phi);',
+    '    float fw = fanField(local);',
+    '    float lit = clamp(cw + 0.85 * fw, 0.0, 1.0);',
+    '    float radW = mix(1.14, 0.50, smoothstep(1.14, 3.25, r0));',
+    '    float tw = 0.80 + 0.20 * sin(t * twK + seed * TAU + age * 8.0);',
+    '    alpha = aB.y * env * radW * mix(0.40, 1.0, lit) * tw * u_gain;',
+    '    sizePx = aB.x * (0.86 + 0.20 * inversesqrt(max(r, 1.0))) * (1.0 + 0.24 * fw);',
+    '  } else if (kind < 1.5) {',
+    '    // Hot crescent rim dust: orbits through the angular crescent window.',
+    '    float phi0 = aA.x;',
+    '    float r0 = max(aA.y, 1.028);',
+    '    float life = max(aB.z, 1.0);',
+    '    float age = fract(t / life + aC.x);',
+    '    float env = smoothstep(0.0, 0.075, age) * (1.0 - smoothstep(0.90, 1.0, age));',
+    '    float drop = clamp(aC.y, 0.0, max(0.0, r0 - 1.03));',
+    '    float r = max(r0 - drop * age, 1.026);',
+    '    float K = ROT_K * aB.w * life;',
+    '    float travel = (drop > 0.0002)',
+    '      ? K * (2.0 / drop) * (inversesqrt(r) - inversesqrt(r0))',
+    '      : K * age * inversesqrt(r0);',
+    '    float phi = phi0 - travel;',
+    '    phi += 0.020 * sin(3.0 * phi0 + seed * 19.0 + t * 0.041)',
+    '         + 0.009 * sin(5.0 * phi0 - seed * 29.0 - t * 0.053);',
+    '    r += 0.010 * sin(5.0 * phi0 + seed * 27.0 - t * 0.047);',
+    '    r = max(r, 1.030);',
+    '    vec2 local = r * vec2(cos(phi), sin(phi));',
+    '    pos = C + rotT(local * R);',
+    '    float cw = crescentWeight(phi);',
+    '    float fw = fanField(local);',
+    '    float lit = clamp(cw + 0.60 * fw, 0.0, 1.0);',
+    '    float radial = mix(1.0, 0.46, smoothstep(1.16, 1.56, r0));',
+    '    float tw = 0.84 + 0.16 * sin(t * aC.w + seed * TAU + age * 10.0);',
+    '    alpha = aB.y * env * (0.004 + lit) * radial * tw * u_gain;',
+    '    sizePx = aB.x * (0.92 + 0.14 * inversesqrt(max(r, 1.0))) * (1.0 + 0.20 * fw);',
+    '  } else if (kind < 2.5) {',
+    '    // Fan-lit orbit dust: same counterclockwise Keplerian orbits as the disc.',
+    '    // The left fan is a fixed light field; dust flares only while passing it.',
+    '    float phi0 = aA.x;',
+    '    float r0 = max(aA.y, 1.09);',
+    '    float life = max(aB.z, 1.0);',
+    '    float twK = aC.w;',
+    '    float age = fract(t / life + aC.x);',
+    '    float env = smoothstep(0.0, 0.12, age) * (1.0 - smoothstep(0.86, 1.0, age));',
+    '    float drop = clamp(aC.y, 0.0, max(0.0, r0 - 1.045));',
+    '    float r = max(r0 - drop * age, 1.04);',
+    '    float K = ROT_K * max(aB.w, 0.50) * life;',
+    '    float travel = (drop > 0.0002)',
+    '      ? K * (2.0 / drop) * (inversesqrt(r) - inversesqrt(r0))',
+    '      : K * age * inversesqrt(r0);',
+    '    float phi = phi0 - travel;',
+    '    phi += 0.026 * sin(3.0 * phi0 + seed * 17.0 + t * 0.034)',
+    '         + 0.012 * sin(5.0 * phi0 - seed * 31.0 - t * 0.049);',
+    '    r += 0.014 * sin(4.0 * phi0 + seed * 23.0 - t * 0.043)',
+    '       + 0.007 * sin(7.0 * phi0 + seed * 11.0 + t * 0.058);',
+    '    r = max(r, 1.038);',
+    '    vec2 local = r * vec2(cos(phi), sin(phi));',
+    '    pos = C + rotT(local * R);',
+    '    float fw = fanField(local);',
+    '    float cw = crescentWeight(phi);',
+    '    float lit = clamp(1.20 * fw + 0.30 * cw, 0.0, 1.0);',
+    '    float tw = 0.84 + 0.16 * sin(t * twK + seed * TAU);',
+    '    alpha = aB.y * env * (0.05 + 1.00 * lit) * (0.90 + 0.45 * fw) * tw * u_gain;',
+    '    sizePx = aB.x * (0.88 + 0.20 * inversesqrt(max(r, 1.0))) * (0.95 + 0.55 * fw);',
+    '  } else if (kind < 3.5) {',
+    '    // Inner disc dust: Keplerian orbit with a small, smooth inward drift.',
+    '    float phi0 = aA.x;',
+    '    float r0 = max(aA.y, 1.09);',
+    '    float life = max(aB.z, 1.0);',
+    '    float twK = aC.w;',
+    '    float age = fract(t / life + aC.x);',
+    '    float env = smoothstep(0.0, 0.10, age) * (1.0 - smoothstep(0.86, 1.0, age));',
+    '    float drop = clamp(aC.y, 0.0, max(0.0, r0 - 1.045));',
+    '    float r = max(r0 - drop * age, 1.04);',
+    '    float K = ROT_K * max(aB.w, 0.50) * life;',
+    '    float travel = (drop > 0.0002)',
+    '      ? K * (2.0 / drop) * (inversesqrt(r) - inversesqrt(r0))',
+    '      : K * age * inversesqrt(r0);',
+    '    float phi = phi0 - travel;',
+    '    phi += 0.022 * sin(3.0 * phi0 + seed * 19.0 + t * 0.038)',
+    '         + 0.010 * sin(5.0 * phi0 - seed * 29.0 - t * 0.051);',
+    '    r += 0.012 * sin(5.0 * phi0 + seed * 27.0 - t * 0.047);',
+    '    r = max(r, 1.038);',
+    '    vec2 local = r * vec2(cos(phi), sin(phi));',
+    '    pos = C + rotT(local * R);',
+    '    float cw = crescentWeight(phi);',
+    '    float fw = fanField(local);',
+    '    float lit = clamp(max(cw, 1.25 * fw), 0.0, 1.0);',
+    '    float tw = 0.84 + 0.16 * sin(t * twK + seed * TAU + age * 9.0);',
+    '    alpha = aB.y * env * (0.22 + 0.78 * lit) * (0.86 + 0.14 * (1.0 - age)) * tw * u_gain;',
+    '    sizePx = aB.x * (0.82 + 0.26 * (1.0 - age));',
+    '  } else {',
+    '    // Sparse fixed stars.',
+    '    pos = vec2(aA.x, aA.y);',
+    '    float tw = 0.72 + 0.28 * sin(t * aB.z + aC.x);',
+    '    alpha = aB.y * tw * u_gain;',
+    '    sizePx = aB.x * (0.95 + 0.08 * sin(t * aB.z * 0.7 + aC.x * 1.7));',
+    '    spike = aC.y;',
+    '  }',
+    `  vCenter=pos;
+  if(kind<3.5 && u_fx.x>0.) {
+    float strength=u_fx.x;
+    float rim=1.-smoothstep(1.09,1.65,aA.y);
+    alpha+=aB.y*strength*rim*(0.12+0.32*strength)*smoothstep(0.,0.024,alpha);
+    sizePx*=1.+0.44*strength*rim;
+  }
+  if(u_fx.y>0.) {
+    float c=u_fx.y;
+    if(kind>3.5) alpha*=1.-0.84*c;
+    else {
+      float j=fract(seed*173.22+0.31);
+      // Radially stratified collapse: sparse grains lag the inner knots.
+      float k=c+c*(1.-c)*0.32*(j-0.5);
+      vec2 q=localAt(pos);
+      pos=designAt(fallIn(q,k));
+      float live=smoothstep(0.,0.022,alpha);
+      float compactness=smoothstep(0.50,1.,k);
+      alpha*=1.-0.90*compactness;
+      sizePx*=1.-0.62*compactness;
+      if(u_fx.z>0.) {
+        vec3 offset=flight(q,seed,0.);
+        pos+=offset.xy;
+        float lift=smoothstep(0.,0.32,u_fx.z);
+        float visibility=live*aB.y*(0.38+0.62*j)*offset.z;
+        alpha=mix(alpha,visibility,lift);
+        sizePx=mix(sizePx,(1.2+1.4*j+4.8*pow(j,30.))*offset.z,lift);
+      }
+    }
+  }`,
+    '  vKind = kind;',
+    '  vSpike = spike;',
+    '  if (alpha < 0.0035) {',
+    '    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);',
+    '    gl_PointSize = 1.0;',
+    '    vCenter = vec2(0.0);',
+    '    vPx = 0.0;',
+    '    vAlpha = 0.0;',
+    '    return;',
+    '  }',
+    '  gl_Position = vec4((pos.x / SCENE.x) * 2.0 - 1.0, 1.0 - (pos.y / SCENE.y) * 2.0, 0.0, 1.0);',
+    '  gl_PointSize = clamp(sizePx, 1.0, 40.0);',
+    '  vPx = clamp(sizePx, 1.0, 40.0);',
+    '  vAlpha = clamp(alpha, 0.0, 1.0);',
+    '}'
+  ].join('\n');
+
+  var POINT_FS = [
+    '#version 300 es',
+    'precision highp float;',
+    'in vec2 vCenter;',
+    'in float vPx;',
+    'in float vAlpha;',
+    'in float vSpike;',
+    'in float vKind;',
+    'out vec4 outColor;',
+    GLSL_COMMON,
+    GLSL_SHADOW,
+    'void main() {',
+    '  vec2 pc = gl_PointCoord * 2.0 - 1.0;',
+    '  vec2 sceneP = vCenter + pc * (vPx * 0.5);',
+    '  if (shadowSD(sceneP) < 0.006) discard;',
+    '  float d2 = dot(pc, pc);',
+    '  if (d2 > 1.0) discard;',
+    '  float core = exp(-d2 * 8.5);',
+    '  float halo = exp(-d2 * 2.7) * (1.0 - smoothstep(0.35, 1.0, d2)) * 0.42;',
+    '  float a = (core * 0.86 + halo) * vAlpha;',
+    '  if (vKind > 3.5) {',
+    '    float sx = exp(-pc.y * pc.y * 46.0) * max(0.0, 1.0 - abs(pc.x));',
+    '    float sy = exp(-pc.x * pc.x * 46.0) * max(0.0, 1.0 - abs(pc.y));',
+    '    a += (sx + sy) * vSpike * vAlpha * 0.8;',
+    '  }',
+    '  if (a < 0.0025) discard;',
+    '  outColor = vec4(1.0, 1.0, 1.0, clamp(a, 0.0, 1.0));',
+    '}'
+  ].join('\n');
+
+  // -------------------------------------------------------------------------
+  // Streak (instanced quad) shaders: long-exposure plasma hairs.
+  // -------------------------------------------------------------------------
+  var STREAK_VS = [
+    '#version 300 es',
+    'precision highp float;',
+    'precision highp int;',
+    'layout(location=0) in vec4 aA;',  // orbit: phi0, rho0, seed, kind(0 field, 1 crescent, 2 fan-lit)
+    'layout(location=1) in vec4 aB;',  // lenPx, alpha, life, omegaMul
+    'layout(location=2) in vec4 aC;',  // phase, drop, widthPx, twK
+    'uniform float u_time;',
+    'uniform float u_gain;',
+    'out vec2 vScene;',
+    'out vec3 vUv;',
+    'out float vAlpha;',
+    'out float vKind;',
+    GLSL_COMMON,
+    projection, flight,
+    'const float T_INNER = 86.0;',
+    'const float R_INNER = 1.1;',
+    'const float ROT_K = TAU / T_INNER * pow(R_INNER, 1.5);',
+    'void main() {',
+    '  float t = max(u_time, 0.0);',
+    '  float kind = aA.w;',
+    '  float seed = aA.z;',
+    '  vec2 center = vec2(0.0);',
+    '  vec2 tang = vec2(1.0, 0.0);',
+    '  float lenPx = aB.x;',
+    '  float alpha = 0.0;',
+    '  if (kind < 2.5) {',
+    '    float phi0 = aA.x;',
+    '    float r0 = max(aA.y, 1.06);',
+    '    float life = max(aB.z, 1.0);',
+    '    float age = fract(t / life + aC.x);',
+    '    float env = smoothstep(0.0, 0.12, age) * (1.0 - smoothstep(0.82, 1.0, age));',
+    '    float drop = clamp(aC.y, 0.0, max(0.0, r0 - 1.045));',
+    '    float r = max(r0 - drop * age, 1.04);',
+    '    float K = ROT_K * max(aB.w, 0.50) * life;',
+    '    float travel = (drop > 0.0002)',
+    '      ? K * (2.0 / drop) * (inversesqrt(r) - inversesqrt(r0))',
+    '      : K * age * inversesqrt(r0);',
+    '    float phi = phi0 - travel;',
+    '    phi += (kind < 0.5 ? 0.030 : 0.026) * sin(3.0 * phi0 + seed * 17.0 + t * 0.034)',
+    '         + (kind < 0.5 ? 0.014 : 0.012) * sin(5.0 * phi0 - seed * 31.0 - t * 0.049);',
+    '    r += 0.015 * sin(4.0 * phi0 + seed * 23.0 - t * 0.043);',
+    '    r = max(r, 1.038);',
+    '    float cs = cos(phi), sn = sin(phi);',
+    '    vec2 local = r * vec2(cs, sn);',
+    '    center = C + rotT(local * R);',
+    '    tang = normalize(rotT(vec2(-R.x * sn, R.y * cs)));',
+    '    float cw = crescentWeight(phi);',
+    '    float fw = fanField(local);',
+    '    float radial = mix(1.0, 0.42, smoothstep(1.16, 1.56, r0));',
+    '    float lit = clamp(1.20 * fw + 0.30 * cw, 0.0, 1.0);',
+    '    float weight = (kind < 0.5)',
+    '      ? mix(1.12, 0.50, smoothstep(1.16, 3.25, r0)) * mix(0.42, 1.0, clamp(cw + 0.85 * fw, 0.0, 1.0))',
+    '      : (kind < 1.5 ? (0.004 + clamp(cw + 0.60 * fw, 0.0, 1.0)) * radial',
+    '                    : (0.05 + 1.00 * lit) * (0.90 + 0.45 * fw));',
+    '    float tw = 0.84 + 0.16 * sin(t * aC.w + seed * TAU + age * 7.0);',
+    '    alpha = aB.y * env * weight * tw * u_gain;',
+    '    lenPx *= 0.90 + 0.15 * sin(seed * 23.0);',
+    '  } else {',
+    '    alpha = 0.0;',
+    '  }',
+    '  float side = ((gl_VertexID & 1) == 0) ? -1.0 : 1.0;',
+    '  float edge = ((gl_VertexID & 2) == 0) ? -1.0 : 1.0;',
+    '  vec2 normal = vec2(-tang.y, tang.x);',
+    '  vec2 p = center + tang * (side * lenPx * 0.5) + normal * (edge * aC.z * 0.5);',
+    `  // A segmented strip follows the orbital ellipse, extending behind the
+  // moving head. The original four-vertex path remains intact at rest.
+  if(u_fx.x>0.) {
+    float f=float(gl_VertexID/2)/12.;
+    edge=(gl_VertexID & 1)==0 ? -1. : 1.;
+    side=2.*f-1.;
+    float amount=u_fx.x;
+    vec2 q=turn(center-C,-0.1)/R;
+    float r=length(q);
+    float arc=(0.32+1.7*amount*amount)*amount*(0.45+0.8*seed)/pow(r,1.5);
+    float bend=arc*f;
+    vec2 radial=turn(q,bend);
+    float width=aC.z*(1.+0.65*amount);
+    float drift=0.018*bend*(seed-0.25);
+    vec2 orbit=C+rotT(radial*R*(1.+drift)+normalize(radial)*edge*width*0.5);
+    // Blend to the curved strip continuously as the exposure grows.
+    p=orbit+turn(tang,bend)*(side*lenPx*0.5);
+    alpha*=1.-0.68*amount;
+    alpha+=amount*aB.y*0.075*smoothstep(0.,0.028,alpha);
+    // Side taper is applied after whole-strip culling below.
+    vScene=p;
+    if(u_fx.y>0.) {
+      float c=u_fx.y;
+      float trailTail=f*(0.55+0.45*seed);
+      // Sample each section at an earlier radius. Tails stretch out during
+      // infall and inside the orbit during recapture, then converge again.
+      float k=c+c*(1.-c)*(u_fx.w*2.-1.)*0.62*trailTail;
+      float jet=smoothstep(0.,0.35,u_fx.z);
+      float squeeze=smoothstep(0.46,1.,c);
+      vec2 track=fallIn(localAt(p),k);
+      vec2 head=fallIn(q,c);
+      vec2 normalPx=normalize(head*R)*edge*aC.z*(0.42+0.48*seed);
+      p=mix(designAt(track),designAt(head)+rotT(normalPx),jet);
+      float glint=0.;
+      if(u_fx.z>0.) {
+        vec3 dust=flight(q,seed,trailTail);
+        float age=max(0.,u_nova-2.65);
+        // A sparse subset of the existing ribbons catches the outgoing light.
+        // Keep the same width on both sides of the moving centre line.
+        float flash=exp(-1.45*age)*pow(fract(79.28*seed),5.);
+        float flying=smoothstep(0.,0.12,u_fx.z);
+        vec2 crossDir=vec2(-dust.y,dust.x)/max(1.,length(dust.xy));
+        vec2 crossPx=crossDir*edge*aC.z*dust.z*(0.74+1.84*flash);
+        p+=dust.xy+jet*flying*(crossPx-rotT(normalPx));
+        glint=flying*(0.32+4.8*flash);
+      }
+      alpha*=mix(1.-0.95*squeeze,(0.3+0.65*seed)*0.78+glint,jet);
+    }
+  } else {
+    vScene=p;
+  }`,
+    '  if (alpha < 0.003) {',
+    '    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);',
+    '    vScene = vec2(0.0);',
+    '    vUv = vec3(0.0);',
+    '    vAlpha = 0.0;',
+    '    vKind = kind;',
+    '    return;',
+    '  }',
+    '  gl_Position = vec4((p.x / SCENE.x) * 2.0 - 1.0, (1.0 - (p.y / SCENE.y) * 2.0), 0.0, 1.0);',
+    '  vUv = vec3(side, edge, seed);',
+    '  alpha *= 1.0 - 0.36*side*u_fx.x;',
+    '  vAlpha = clamp(alpha, 0.0, 1.0);',
+    '  vKind = kind;',
+    '}'
+  ].join('\n');
+
+  var STREAK_FS = [
+    '#version 300 es',
+    'precision highp float;',
+    'in vec2 vScene;',
+    'in vec3 vUv;',
+    'in float vAlpha;',
+    'in float vKind;',
+    'out vec4 outColor;',
+    GLSL_COMMON,
+    GLSL_SHADOW,
+    'void main() {',
+    '  if (shadowSD(vScene) < 0.006) discard;',
+    '  float along = vUv.x;',
+    '  float across = vUv.y;',
+    '  float seed = vUv.z;',
+    '  float taper = pow(max(0.0, 1.0 - along * along), 1.12);',
+    '  float profile = exp(-across * across * 3.4) * taper;',
+    '  float lumps = 0.50 + 0.50 * sin(along * 4.8 + seed * 37.0 + 1.7 * sin(along * 2.4 + seed * 19.0));',
+    '  float micro = 0.70 + 0.30 * sin(along * 21.0 + seed * 71.0 + across * 2.7);',
+    '  float a = vAlpha * profile * (0.36 + 0.64 * lumps) * micro;',
+    '  if (a < 0.0022) discard;',
+    '  outColor = vec4(1.0, 1.0, 1.0, clamp(a, 0.0, 1.0));',
+    '}'
+  ].join('\n');
+
+  // -------------------------------------------------------------------------
+  // CPU-side data generation (run once at create).
+  // -------------------------------------------------------------------------
+  function mulberry32(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function makeRng(seed) {
+    var r = mulberry32(seed);
+    function rr(a, b) { return a + (b - a) * r(); }
+    function gauss(limit) {
+      var u = 1.0 - r();
+      var v = r();
+      var g = Math.sqrt(-2.0 * Math.log(u > 1e-7 ? u : 1e-7)) * Math.cos(TAU * v);
+      if (g > limit) return limit;
+      if (g < -limit) return -limit;
+      return g;
+    }
+    return { r: r, rr: rr, gauss: gauss };
+  }
+
+  function clamp(x, a, b) { return x < a ? a : (x > b ? b : x); }
+
+  var ORBIT_LANES = [1.115, 1.17, 1.24, 1.32, 1.41, 1.51, 1.63, 1.77, 1.93, 2.12, 2.34, 2.60, 2.90, 3.25, 3.62];
+
+  // Build one point-sprite population. 12 floats per instance.
+  function buildPointData(density, seedBase) {
+    var counts = {
+      swirl: Math.round(70000 * density),
+      crescent: Math.round(46000 * density),
+      fan: Math.round(30000 * density),
+      infall: Math.round(14000 * density),
+      stars: Math.round(2400 * density)
+    };
+    var total = counts.swirl + counts.crescent + counts.fan + counts.infall + counts.stars;
+    var data = new Float32Array(total * 12);
+    var rng = makeRng((seedBase ^ 0x9A7F31C5) >>> 0);
+    var o = 0;
+    var i;
+
+    function put(ax, ay, az, aw, bx, by, bz, bw, cx, cy, cz, cw) {
+      data[o++] = ax; data[o++] = ay; data[o++] = az; data[o++] = aw;
+      data[o++] = bx; data[o++] = by; data[o++] = bz; data[o++] = bw;
+      data[o++] = cx; data[o++] = cy; data[o++] = cz; data[o++] = cw;
+    }
+
+    // ---- 0. Swirling disc dust -------------------------------------------
+    for (i = 0; i < counts.swirl; i++) {
+      var lane = rng.r() < 0.64;
+      var rho0;
+      if (lane) {
+        var li = Math.floor(Math.pow(rng.r(), 1.28) * ORBIT_LANES.length);
+        rho0 = ORBIT_LANES[li] + rng.gauss(0.9) * 0.033;
+      } else {
+        rho0 = 1.10 + 2.78 * Math.pow(rng.r(), 1.72);
+      }
+      rho0 = clamp(rho0, 1.09, 3.88);
+      var phi0 = rng.r() * TAU;
+      var seed = rng.r();
+      var life = lane ? rng.rr(155, 295) : rng.rr(130, 245);
+      var maxDrop = Math.max(0.012, Math.min(0.42, rho0 - 1.065));
+      var drop = maxDrop * (0.22 + 0.78 * rng.r());
+      var pick = rng.r();
+      var size, alpha;
+      if (pick < 0.78) {
+        size = rng.rr(1.30, 2.75);
+        alpha = rng.rr(0.18, 0.48);
+      } else if (pick < 0.95) {
+        size = rng.rr(2.75, 4.40);
+        alpha = rng.rr(0.28, 0.62);
+      } else {
+        size = rng.rr(4.60, 8.40);
+        alpha = rng.rr(0.42, 0.82);
+      }
+      if (lane) alpha *= 1.20;
+      if (!lane && rho0 > 2.9) alpha *= 0.62;
+      put(phi0, rho0, seed, 0,
+          size, alpha, life, 0,
+          rng.r(), drop, rng.rr(0.92, 1.08), rng.rr(0.35, 1.30));
+    }
+
+    // ---- 1. Hot crescent rim dust ----------------------------------------
+    for (i = 0; i < counts.crescent; i++) {
+      var sSel = rng.r();
+      var rc;
+      if (sSel < 0.12) rc = rng.rr(1.032, 1.055);
+      else if (sSel < 0.58) rc = rng.rr(1.055, 1.13);
+      else if (sSel < 0.86) rc = rng.rr(1.13, 1.25);
+      else rc = rng.rr(1.25, 1.58);
+      var phc = rng.r() * TAU;
+      var sdc = rng.r();
+      var maxDc = Math.max(0.004, rc - 1.030);
+      var dropc = Math.min(maxDc, rng.rr(0.008, 0.085));
+      var pickc = rng.r();
+      var sizec, alphac;
+      if (pickc < 0.80) {
+        sizec = rng.rr(1.25, 2.75);
+        alphac = rng.rr(0.22, 0.55);
+      } else if (pickc < 0.965) {
+        sizec = rng.rr(2.75, 4.50);
+        alphac = rng.rr(0.34, 0.68);
+      } else {
+        sizec = rng.rr(4.60, 7.80);
+        alphac = rng.rr(0.42, 0.80);
+      }
+      if (rc < 1.09) alphac *= 1.12;
+      put(phc, rc, sdc, 1,
+          sizec, alphac, rng.rr(62, 140), rng.rr(0.94, 1.06),
+          rng.r(), dropc, 0, rng.rr(0.40, 1.50));
+    }
+
+    // ---- 2. Fan-lit orbit dust -------------------------------------------
+    // Dust that orbits with the disc and flares as it crosses the fixed fan.
+    for (i = 0; i < counts.fan; i++) {
+      var rhoF = 1.10 + 2.25 * Math.pow(rng.r(), 2.15);
+      rhoF = clamp(rhoF, 1.09, 3.38);
+      var maxDropF = Math.max(0.012, Math.min(0.20, rhoF - 1.06));
+      var dropF = Math.min(maxDropF * (0.20 + 0.68 * rng.r()), rhoF - 1.045);
+      var pickF = rng.r();
+      var sizeF, alphaF;
+      if (pickF < 0.78) {
+        sizeF = rng.rr(1.25, 2.80);
+        alphaF = rng.rr(0.36, 0.74);
+      } else if (pickF < 0.95) {
+        sizeF = rng.rr(2.80, 4.50);
+        alphaF = rng.rr(0.50, 0.90);
+      } else {
+        sizeF = rng.rr(4.60, 7.60);
+        alphaF = rng.rr(0.62, 1.00);
+      }
+      put(rng.r() * TAU, rhoF, rng.r(), 2,
+          sizeF, alphaF, rng.rr(105, 225), rng.rr(0.94, 1.06),
+          rng.r(), dropF, 0, rng.rr(0.40, 1.50));
+    }
+
+    // ---- 3. Inner disc dust: Keplerian orbit + small smooth drift ---------
+    for (i = 0; i < counts.infall; i++) {
+      var selI = rng.r();
+      var r0i;
+      if (selI < 0.24) r0i = rng.rr(1.14, 1.55);
+      else if (selI < 0.74) r0i = rng.rr(1.55, 2.55);
+      else r0i = rng.rr(2.55, 4.10);
+      var picki = rng.r();
+      var sizei, alphai;
+      if (picki < 0.70) {
+        sizei = rng.rr(1.40, 2.80);
+        alphai = rng.rr(0.22, 0.54);
+      } else if (picki < 0.92) {
+        sizei = rng.rr(2.80, 4.60);
+        alphai = rng.rr(0.34, 0.68);
+      } else {
+        sizei = rng.rr(4.50, 7.80);
+        alphai = rng.rr(0.46, 0.84);
+      }
+      var maxDi = Math.max(0.010, Math.min(0.32, r0i - 1.06));
+      var dropi = Math.min(maxDi * (0.18 + 0.72 * rng.r()), r0i - 1.045);
+      put(rng.r() * TAU, r0i, rng.r(), 3,
+          sizei, alphai, rng.rr(95, 210), rng.rr(0.94, 1.06),
+          rng.r(), dropi, 0, rng.rr(0.45, 1.60));
+    }
+
+    // ---- 4. Sparse stars --------------------------------------------------
+    var ct = Math.cos(TILT);
+    var st = Math.sin(TILT);
+    for (i = 0; i < counts.stars; i++) {
+      var x = 0;
+      var y = 0;
+      for (var guard = 0; guard < 20; guard++) {
+        x = rng.r() * W;
+        y = rng.r() * H;
+        var dx = (x - CX) / RX;
+        var dy = (y - CY) / RY;
+        var qx = ct * dx + st * dy;
+        var qy = -st * dx + ct * dy;
+        if (Math.sqrt(qx * qx + qy * qy) > 1.38) break;
+      }
+      var picks = rng.r();
+      var sizes, alphas, spikes;
+      if (picks < 0.85) {
+        sizes = rng.rr(1.20, 2.40);
+        alphas = 0.16 + 0.46 * Math.pow(rng.r(), 1.6);
+        spikes = 0;
+      } else if (picks < 0.975) {
+        sizes = rng.rr(2.40, 3.90);
+        alphas = 0.30 + 0.42 * rng.r();
+        spikes = rng.r() < 0.30 ? rng.rr(0.15, 0.34) : 0;
+      } else {
+        sizes = rng.rr(4.20, 6.40);
+        alphas = rng.rr(0.56, 0.90);
+        spikes = rng.rr(0.38, 0.78);
+      }
+      put(x, y, rng.r(), 4,
+          sizes, alphas, rng.rr(0.35, 1.40), 0,
+          rng.r() * TAU, spikes, 0, 0);
+    }
+
+    return { data: data, counts: counts, total: total };
+  }
+
+  // Build one streak population. 12 floats per instance.
+  function buildStreakData(density, seedBase) {
+    var total = Math.round(14000 * density);
+    var data = new Float32Array(total * 12);
+    var rng = makeRng((seedBase ^ 0x4C3D2B1F) >>> 0);
+    var o = 0;
+    var counts = { field: 0, crescent: 0, fan: 0 };
+
+    function put(ax, ay, az, aw, bx, by, bz, bw, cx, cy, cz, cw) {
+      data[o++] = ax; data[o++] = ay; data[o++] = az; data[o++] = aw;
+      data[o++] = bx; data[o++] = by; data[o++] = bz; data[o++] = bw;
+      data[o++] = cx; data[o++] = cy; data[o++] = cz; data[o++] = cw;
+    }
+
+    for (var i = 0; i < total; i++) {
+      var k = rng.r();
+      if (k < 0.56) {
+        // Outer field lensed arc streak.
+        var rho0;
+        if (rng.r() < 0.60) {
+          var li = Math.floor(Math.pow(rng.r(), 1.22) * ORBIT_LANES.length);
+          rho0 = ORBIT_LANES[li] + rng.gauss(0.9) * 0.045;
+        } else {
+          rho0 = 1.22 + 2.55 * Math.pow(rng.r(), 1.25);
+        }
+        rho0 = clamp(rho0, 1.20, 3.86);
+        var maxDrop = Math.max(0.02, Math.min(0.36, rho0 - 1.08));
+        var drop = maxDrop * (0.25 + 0.75 * rng.r());
+        var len = rng.rr(16, 92) * (0.82 + 0.24 * clamp(rho0 / 3.2, 0, 1));
+        put(rng.r() * TAU, rho0, rng.r(), 0,
+            len, rng.rr(0.13, 0.33), rng.rr(155, 320), rng.rr(0.93, 1.07),
+            rng.r(), drop, rng.rr(0.80, 2.05), rng.rr(0.30, 1.00));
+        counts.field++;
+      } else if (k < 0.82) {
+        // Inner crescent rim hairline.
+        var rc = rng.r() < 0.56 ? rng.rr(1.065, 1.16) : rng.rr(1.16, 1.45);
+        var maxDc = Math.max(0.004, rc - 1.03);
+        var dropc = Math.min(maxDc, rng.rr(0.008, 0.075));
+        put(rng.r() * TAU, rc, rng.r(), 1,
+            rng.rr(12, 48), rng.rr(0.12, 0.36), rng.rr(72, 140), rng.rr(0.95, 1.05),
+            rng.r(), dropc, rng.rr(0.70, 1.70), rng.rr(0.40, 1.30));
+        counts.crescent++;
+      } else {
+        // Fan-lit orbit filament: follows the same Keplerian flow as the disc.
+        var rf0 = 1.10 + 2.20 * Math.pow(rng.r(), 2.15);
+        rf0 = clamp(rf0, 1.09, 3.35);
+        var maxDf = Math.max(0.012, Math.min(0.20, rf0 - 1.06));
+        var dropf = Math.min(maxDf * (0.20 + 0.68 * rng.r()), rf0 - 1.045);
+        put(rng.r() * TAU, rf0, rng.r(), 2,
+            rng.rr(18, 70), rng.rr(0.20, 0.42), rng.rr(110, 240), rng.rr(0.93, 1.07),
+            rng.r(), dropf, rng.rr(0.72, 1.65), rng.rr(0.40, 1.30));
+        counts.fan++;
+      }
+    }
+    return { data: data, counts: counts, total: total };
+  }
+
+  // -------------------------------------------------------------------------
+  // WebGL helpers
+  // -------------------------------------------------------------------------
+  function compileShader(gl, type, src) {
+    var sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      var log = gl.getShaderInfoLog(sh) || 'unknown compile error';
+      gl.deleteShader(sh);
+      throw new Error('EventHorizonParticles: shader compile failed: ' + log);
+    }
+    return sh;
+  }
+
+  function buildProgram(gl, vsSrc, fsSrc) {
+    var vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+    var fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+    var prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      var log = gl.getProgramInfoLog(prog) || 'unknown link error';
+      gl.deleteProgram(prog);
+      throw new Error('EventHorizonParticles: program link failed: ' + log);
+    }
+    return {
+      program: prog,
+      u_time: gl.getUniformLocation(prog, 'u_time'),
+      fx: gl.getUniformLocation(prog,'u_fx'),
+      nova: gl.getUniformLocation(prog,'u_nova'),
+      u_gain: gl.getUniformLocation(prog, 'u_gain')
+    };
+  }
+
+  function buildInstanceVAO(gl, data, total) {
+    var vao = gl.createVertexArray();
+    var buf = gl.createBuffer();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    for (var i = 0; i < 3; i++) {
+      gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 48, i * 16);
+      gl.vertexAttribDivisor(i, 1);
+    }
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    return { vao: vao, buf: buf, count: total };
+  }
+
+  function deleteVAO(gl, obj) {
+    if (!obj) return;
+    if (obj.vao) gl.deleteVertexArray(obj.vao);
+    if (obj.buf) gl.deleteBuffer(obj.buf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Module factory
+  // -------------------------------------------------------------------------
+  function create(gl, options) {
+    if (!gl) throw new Error('EventHorizonParticles: WebGL2 context required');
+    options = options || {};
+    var density = +options.density;
+    if (!isFinite(density)) density = DEFAULT_DENSITY;
+    density = clamp(density, MIN_DENSITY, MAX_DENSITY);
+    var gain = +options.gain;
+    if (!isFinite(gain)) gain = 1.0;
+    gain = clamp(gain, 0.2, 2.5);
+    var seed = options.seed === undefined ? 0x0E0E7B02 : (options.seed >>> 0);
+
+    var pointProg = buildProgram(gl, POINT_VS, POINT_FS);
+    var streakProg = buildProgram(gl, STREAK_VS, STREAK_FS);
+    var pointData = buildPointData(density, seed);
+    var streakData = buildStreakData(density, seed);
+    var pointObj = null;
+    var streakObj = null;
+    var disposed = false;
+
+    try {
+      pointObj = buildInstanceVAO(gl, pointData.data, pointData.total);
+      streakObj = streakData.total > 0 ? buildInstanceVAO(gl, streakData.data, streakData.total) : null;
+    } catch (err) {
+      deleteVAO(gl, pointObj);
+      deleteVAO(gl, streakObj);
+      gl.deleteProgram(pointProg.program);
+      gl.deleteProgram(streakProg.program);
+      throw err;
+    }
+
+    // CPU arrays are no longer needed after upload.
+    pointData.data = null;
+    streakData.data = null;
+
+    var stats = {
+      points: pointData.total,
+      streaks: streakData.total,
+      total: pointData.total + streakData.total,
+      density: density,
+      gain: gain,
+      pointsBreakdown: pointData.counts,
+      streaksBreakdown: streakData.counts,
+      drawCalls: (streakData.total > 0 ? 2 : 1)
+    };
+
+    function uniforms(program,f) {
+      gl.uniform4f(program.fx,f.trail,f.collapse,f.cloud,f.curl);
+      gl.uniform1f(program.nova,f.nova);
+    }
+    function draw(timeSeconds,f) {
+      if (disposed) return;
+      var t = (typeof timeSeconds === 'number' && isFinite(timeSeconds)) ? timeSeconds : 0;
+
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.enable(gl.BLEND);
+      gl.blendEquation(gl.FUNC_ADD);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+
+      // 1) Point-sprite dust.
+      gl.useProgram(pointProg.program); uniforms(pointProg,f);
+      gl.uniform1f(pointProg.u_time, t);
+      gl.uniform1f(pointProg.u_gain, gain);
+      gl.bindVertexArray(pointObj.vao);
+      gl.drawArraysInstanced(gl.POINTS, 0, 1, pointObj.count);
+
+      // 2) Long-exposure plasma streaks.
+      if (streakObj) {
+        gl.useProgram(streakProg.program); uniforms(streakProg,f);
+        gl.uniform1f(streakProg.u_time, t);
+        gl.uniform1f(streakProg.u_gain, gain);
+        gl.bindVertexArray(streakObj.vao);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, f.trail>0 ? 26 : 4, streakObj.count);
+      }
+
+      gl.bindVertexArray(null);
+      gl.useProgram(null);
+    }
+
+    function dispose() {
+      if (disposed) return;
+      disposed = true;
+      try {
+        deleteVAO(gl, pointObj);
+        deleteVAO(gl, streakObj);
+        gl.deleteProgram(pointProg.program);
+        gl.deleteProgram(streakProg.program);
+      } catch (e) { /* context may already be gone */ }
+      pointObj = null;
+      streakObj = null;
+    }
+
+    return { draw: draw, stats: stats, dispose: dispose };
+  }
+
+  root.EventHorizonParticles = {
+    create: create,
+    version: '1.1.0',
+    SHADERS: {
+      pointVertex: POINT_VS,
+      pointFragment: POINT_FS,
+      streakVertex: STREAK_VS,
+      streakFragment: STREAK_FS
+    }
+  };
+})(typeof window !== 'undefined' ? window : this);
+
+</script>
+<script>
+/* ---- src/gl-engine.js ---- */
+/* EVENT HORIZON — WebGL2 host engine.
+ *
+ * Draws the procedural cosmic-dust backdrop into a half-resolution offscreen
+ * target, upsamples it to the fixed 3840x2400 canvas, then adds full-resolution
+ * GPU-instanced dust from window.EventHorizonParticles.
+ *
+ * Exposes window.EventHorizonGL = { create(canvas, options) }.
+ * All motion is a pure function of time in seconds. No per-frame allocations.
+ */
+(function (root) {
+  'use strict';
+
+  var W = 3840;
+  var H = 2400;
+  var DEFAULT_BACKDROP_SCALE = 0.5;
+  var MIN_BACKDROP_SCALE = 0.35;
+  var MAX_BACKDROP_SCALE = 1.0;
+
+  // Fullscreen triangle generated from gl_VertexID. Maps the RGBA8 backdrop
+  // target onto the 3840x2400 canvas with linear filtering.
+  var BLIT_VS = [
+    '#version 300 es',
+    'precision highp float;',
+    'out vec2 vUv;',
+    'void main() {',
+    '  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));',
+    '  vUv = p;',
+    '  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);',
+    '}'
+  ].join('\n');
+
+  var BLIT_FS = [
+    '#version 300 es',
+    'precision highp float;',
+    'uniform sampler2D u_tex;',
+    'in vec2 vUv;',
+    'out vec4 outColor;',
+    'void main() {',
+    '  outColor = vec4(texture(u_tex, vUv).rgb, 1.0);',
+    '}'
+  ].join('\n');
+
+  function clamp(x, a, b) { return x < a ? a : (x > b ? b : x); }
+
+  function compileShader(gl, type, src, label) {
+    var sh = gl.createShader(type);
+    if (!sh) throw new Error('EventHorizonGL: could not create shader (' + label + ')');
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      var log = gl.getShaderInfoLog(sh) || 'unknown compile error';
+      gl.deleteShader(sh);
+      throw new Error('EventHorizonGL: ' + label + ' shader compile failed: ' + log);
+    }
+    return sh;
+  }
+
+  function makeProgram(gl, vsSrc, fsSrc, label) {
+    var vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc, label + ' vertex');
+    var fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc, label + ' fragment');
+    var prog = gl.createProgram();
+    if (!prog) {
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      throw new Error('EventHorizonGL: could not create program (' + label + ')');
+    }
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      var log = gl.getProgramInfoLog(prog) || 'unknown link error';
+      gl.deleteProgram(prog);
+      throw new Error('EventHorizonGL: ' + label + ' program link failed: ' + log);
+    }
+    return prog;
+  }
+
+  function detectRenderer(gl) {
+    var name = '';
+    try {
+      var ext = gl.getExtension('WEBGL_debug_renderer_info');
+      if (ext) name = gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '';
+      if (!name) name = gl.getParameter(gl.RENDERER) || '';
+    } catch (e) { name = ''; }
+    return String(name || 'WebGL2');
+  }
+
+  function create(canvas, options) {
+    if (!canvas || typeof canvas.getContext !== 'function') {
+      throw new Error('EventHorizonGL: a canvas element is required');
+    }
+    options = options || {};
+
+    var attrs = {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      premultipliedAlpha: false,
+      preserveDrawingBuffer: false,
+      powerPreference: 'high-performance',
+      failIfMajorPerformanceCaveat: options.allowSoftware === true ? false : true
+    };
+    if (options.contextAttributes) {
+      for (var k in options.contextAttributes) {
+        if (Object.prototype.hasOwnProperty.call(options.contextAttributes, k)) {
+          attrs[k] = options.contextAttributes[k];
+        }
+      }
+    }
+
+    var gl = null;
+    try { gl = canvas.getContext('webgl2', attrs); } catch (e) { gl = null; }
+    if (!gl) throw new Error('EventHorizonGL: WebGL2 unavailable or software-only');
+
+    var renderer = detectRenderer(gl);
+    if (options.allowSoftware !== true &&
+        /swiftshader|llvmpipe|softpipe|software|basic render/i.test(renderer)) {
+      throw new Error('EventHorizonGL: software WebGL renderer rejected (' + renderer + ')');
+    }
+
+    var backdropDef = root.EHBackdrop;
+    if (!backdropDef || typeof backdropDef.vert !== 'string' || typeof backdropDef.frag !== 'string') {
+      throw new Error('EventHorizonGL: backdrop shader source unavailable');
+    }
+    var particleApi = root.EventHorizonParticles;
+    if (!particleApi || typeof particleApi.create !== 'function') {
+      throw new Error('EventHorizonGL: particle module unavailable');
+    }
+
+    var backdropScale = +options.backdropScale;
+    if (!isFinite(backdropScale) || backdropScale <= 0) backdropScale = DEFAULT_BACKDROP_SCALE;
+    backdropScale = clamp(backdropScale, MIN_BACKDROP_SCALE, MAX_BACKDROP_SCALE);
+    var bw = Math.max(2, Math.round(W * backdropScale));
+    var bh = Math.max(2, Math.round(H * backdropScale));
+
+    var density = +options.density;
+    if (!isFinite(density)) density = 1;
+    density = clamp(density, 0.2, 1.2);
+
+    canvas.width = W;
+    canvas.height = H;
+
+    var stats = {
+      kind: 'webgl2',
+      width: W,
+      height: H,
+      backdropWidth: bw,
+      backdropHeight: bh,
+      backdropScale: backdropScale,
+      density: density,
+      renderer: renderer,
+      contextLost: false,
+      restorations: 0,
+      points: 0,
+      streaks: 0,
+      instances: 0,
+      drawsPerFrame: 3,
+      particleStats: null
+    };
+
+    var gpu = null;
+    var disposed = false;
+    var lost = false;
+
+    function readParticleCount(ps, keys) {
+      if (!ps) return 0;
+      for (var i = 0; i < keys.length; i++) {
+        var v = ps[keys[i]];
+        if (typeof v === 'number' && isFinite(v)) return v;
+      }
+      return 0;
+    }
+
+    function syncStats() {
+      var ps = (gpu && gpu.particles && gpu.particles.stats) ? gpu.particles.stats : null;
+      stats.particleStats = ps;
+      var points = readParticleCount(ps, ['points', 'pointCount', 'dust', 'sprites']);
+      var streaks = readParticleCount(ps, ['streaks', 'streakCount', 'filaments', 'ribbons']);
+      var total = readParticleCount(ps, ['instances', 'total', 'drawn', 'particles']);
+      stats.points = points;
+      stats.streaks = streaks;
+      stats.instances = total > 0 ? total : (points + streaks);
+    }
+
+    function cleanupGPU(g) {
+      if (!g) return;
+      if (g.particles) {
+        try { if (typeof g.particles.dispose === 'function') g.particles.dispose(); } catch (e) { /* ignore */ }
+        g.particles = null;
+      }
+      try { if (g.backdropProg) gl.deleteProgram(g.backdropProg); } catch (e) { /* ignore */ }
+      try { if (g.blitProg) gl.deleteProgram(g.blitProg); } catch (e) { /* ignore */ }
+      try { if (g.fbo) gl.deleteFramebuffer(g.fbo); } catch (e) { /* ignore */ }
+      try { if (g.tex) gl.deleteTexture(g.tex); } catch (e) { /* ignore */ }
+      try { if (g.emptyVAO) gl.deleteVertexArray(g.emptyVAO); } catch (e) { /* ignore */ }
+      g.backdropProg = null;
+      g.blitProg = null;
+      g.fbo = null;
+      g.tex = null;
+      g.emptyVAO = null;
+    }
+
+    function buildGPU() {
+      var g = {
+        backdropProg: null,
+        backdropTime: null,
+        backdropRes: null,
+        blitProg: null,
+        blitTex: null,
+        fbo: null,
+        tex: null,
+        emptyVAO: null,
+        particles: null
+      };
+      try {
+        g.backdropProg = makeProgram(gl, backdropDef.vert, backdropDef.frag, 'backdrop');
+        g.backdropTime = gl.getUniformLocation(g.backdropProg, 'u_time');
+        g.fx=gl.getUniformLocation(g.backdropProg,'u_fx');
+        g.nova=gl.getUniformLocation(g.backdropProg,'u_nova');
+        g.backdropRes = gl.getUniformLocation(g.backdropProg, 'u_res');
+
+        g.blitProg = makeProgram(gl, BLIT_VS, BLIT_FS, 'blit');
+        g.blitTex = gl.getUniformLocation(g.blitProg, 'u_tex');
+
+        g.emptyVAO = gl.createVertexArray();
+        if (!g.emptyVAO) throw new Error('EventHorizonGL: could not create vertex array');
+
+        g.tex = gl.createTexture();
+        if (!g.tex) throw new Error('EventHorizonGL: could not create backdrop texture');
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, g.tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, bw, bh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+
+        g.fbo = gl.createFramebuffer();
+        if (!g.fbo) throw new Error('EventHorizonGL: could not create backdrop framebuffer');
+        gl.bindFramebuffer(gl.FRAMEBUFFER, g.fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, g.tex, 0);
+        var status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        if (status !== gl.FRAMEBUFFER_COMPLETE) {
+          throw new Error('EventHorizonGL: backdrop framebuffer incomplete (0x' + status.toString(16) + ')');
+        }
+
+        g.particles = particleApi.create(gl, { density: density });
+        if (!g.particles || typeof g.particles.draw !== 'function') {
+          throw new Error('EventHorizonGL: particle module returned an invalid system');
+        }
+      } catch (err) {
+        cleanupGPU(g);
+        throw err;
+      }
+      return g;
+    }
+
+    try {
+      gpu = buildGPU();
+    } catch (err) {
+      throw err;
+    }
+    syncStats();
+
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.BLEND);
+    gl.colorMask(true, true, true, true);
+    gl.clearColor(0.0, 0.0, 0.0, 1.0);
+    gl.viewport(0, 0, W, H);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    function onLost(ev) {
+      if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+      lost = true;
+      stats.contextLost = true;
+      if (typeof options.onContextLost === 'function') {
+        try { options.onContextLost(); } catch (e) { /* ignore callback errors */ }
+      }
+    }
+
+    function onRestored() {
+      if (disposed) return;
+      try {
+        cleanupGPU(gpu);
+        gpu = null;
+        gpu = buildGPU();
+        lost = false;
+        stats.contextLost = false;
+        stats.restorations++;
+        syncStats();
+        if (typeof options.onContextRestored === 'function') {
+          try { options.onContextRestored(); } catch (e) { /* ignore callback errors */ }
+        }
+      } catch (err) {
+        lost = true;
+        stats.contextLost = true;
+        if (typeof options.onError === 'function') {
+          try { options.onError(err); } catch (e) { /* ignore callback errors */ }
+        }
+      }
+    }
+    canvas.addEventListener('webglcontextlost', onLost, false);
+    canvas.addEventListener('webglcontextrestored', onRestored, false);
+
+    function render(t,f) {
+      if (disposed || lost || !gpu) return false;
+      var time = (typeof t === 'number' && isFinite(t)) ? t : 0;
+
+      // 1) Procedural backdrop into the offscreen target.
+      gl.bindFramebuffer(gl.FRAMEBUFFER, gpu.fbo);
+      gl.viewport(0, 0, bw, bh);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.colorMask(true, true, true, true);
+      gl.useProgram(gpu.backdropProg);
+      gl.uniform4f(gpu.fx,f.trail,f.collapse,f.cloud,f.curl);
+      gl.uniform1f(gpu.nova,f.nova);
+      if (gpu.backdropTime) gl.uniform1f(gpu.backdropTime, time);
+      if (gpu.backdropRes) gl.uniform2f(gpu.backdropRes, bw, bh);
+      gl.bindVertexArray(gpu.emptyVAO);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      // 2) Upsample to the 3840x2400 canvas.
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, W, H);
+      gl.disable(gl.BLEND);
+      gl.useProgram(gpu.blitProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, gpu.tex);
+      if (gpu.blitTex) gl.uniform1i(gpu.blitTex, 0);
+      gl.bindVertexArray(gpu.emptyVAO);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.bindVertexArray(null);
+
+      // 3) Full-resolution additive dust, filaments and glints.
+      gpu.particles.draw(time,f);
+      gl.bindVertexArray(null);
+      return true;
+    }
+
+    function resize(w, h) {
+      // Fixed 16:10 backing frame. CSS contain scaling is handled by the wrapper.
+      if (canvas.width !== W) canvas.width = W;
+      if (canvas.height !== H) canvas.height = H;
+      return { width: W, height: H, cssWidth: w || 0, cssHeight: h || 0 };
+    }
+
+    function dispose() {
+      if (disposed) return;
+      disposed = true;
+      canvas.removeEventListener('webglcontextlost', onLost, false);
+      canvas.removeEventListener('webglcontextrestored', onRestored, false);
+      try { cleanupGPU(gpu); } catch (e) { /* context may already be gone */ }
+      gpu = null;
+      stats.particleStats = null;
+    }
+
+    return {
+      kind: 'webgl2',
+      render: render,
+      resize: resize,
+      dispose: dispose,
+      stats: stats
+    };
+  }
+
+  root.EventHorizonGL = {
+    create: create,
+    WIDTH: W,
+    HEIGHT: H,
+    DEFAULT_BACKDROP_SCALE: DEFAULT_BACKDROP_SCALE
+  };
+})(typeof window !== 'undefined' ? window : this);
+
+</script>
+<script>
+/* ---- src/fallback.js ---- */
+/*
+ * EVENT HORIZON — Cosmic Dust: Canvas 2D fallback engine
+ * ------------------------------------------------------
+ * Used only when WebGL2 is unavailable. No glyphs, no font atlas: the scene is
+ * a procedural dust painting built once at init, then brought to life with
+ * cached soft dust puffs and thousands of cached glint / speck sprites.
+ *
+ * API:
+ *   window.EventHorizonFallback = { create(canvas, options) }
+ *   create() -> { render(t), resize(w, h), dispose(), kind, stats }
+ *
+ * render(t) is a pure function of t in seconds. Orbit cycles fade to zero at
+ * both ends, so wraps never pop. No per-frame allocations.
+ */
+(function (global) {
+  'use strict';
+
+  const TAU = Math.PI * 2;
+  const PI = Math.PI;
+  const SCENE_W = 1280;
+  const SCENE_H = 800;
+  const S = SCENE_W / 3840;              // 1/3 scene scale
+
+  // Same composition as the GPU edition (scene pixels at 3840 x 2400).
+  const CX = 2050 * S;                   // 683.333
+  const CY = 1090 * S;                   // 363.333
+  const RX = 518 * S;                    // 172.667
+  const RY = 432 * S;                    // 144.0
+  const TILT = 0.10;
+  const CT = Math.cos(TILT);
+  const ST = Math.sin(TILT);
+  const CRESCENT_PEAK = PI + 0.16;
+  const INNER_PERIOD = 86;               // seconds for rho = 1.10
+  const OMEGA_K = TAU / INNER_PERIOD * Math.pow(1.1, 1.5);
+
+  const FAN_LANES = [-0.76, -0.53, -0.30, -0.08, 0.14, 0.35, 0.36, 0.61, 0.82];
+
+  // ---------------------------------------------------------------------------
+  // Small math helpers
+  // ---------------------------------------------------------------------------
+  function clamp(x, a, b) { return x < a ? a : (x > b ? b : x); }
+  function smoothstep(a, b, x) {
+    let t = (x - a) / (b - a);
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+    return t * t * (3 - 2 * t);
+  }
+  function wrapPi(a) {
+    a = (a + PI) % TAU;
+    if (a < 0) a += TAU;
+    return a - PI;
+  }
+  function mulberry32(seed) {
+    let s = seed | 0;
+    return function () {
+      s = (s + 0x6D2B79F5) | 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function gaussFrom(rng) {
+    const u = rng();
+    const v = rng();
+    return Math.sqrt(-2 * Math.log(u > 1e-7 ? u : 1e-7)) * Math.cos(TAU * v);
+  }
+  function gaussClamped(rng, limit) {
+    const g = gaussFrom(rng);
+    return g < -limit ? -limit : (g > limit ? limit : g);
+  }
+
+  // Integer hash -> [0,1)
+  function hash2(ix, iy, seed) {
+    let h = Math.imul(ix | 0, 374761393) ^ Math.imul(iy | 0, 668265263) ^ Math.imul(seed | 0, 1442695041);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    h ^= h >>> 16;
+    return (h >>> 0) / 4294967296;
+  }
+  function vnoise(x, y, seed) {
+    const ix = Math.floor(x);
+    const iy = Math.floor(y);
+    let fx = x - ix;
+    let fy = y - iy;
+    fx = fx * fx * (3 - 2 * fx);
+    fy = fy * fy * (3 - 2 * fy);
+    const a = hash2(ix, iy, seed);
+    const b = hash2(ix + 1, iy, seed);
+    const c = hash2(ix, iy + 1, seed);
+    const d = hash2(ix + 1, iy + 1, seed);
+    const top = a + (b - a) * fx;
+    const bot = c + (d - c) * fx;
+    return top + (bot - top) * fy;
+  }
+  function fbm(x, y, oct, seed) {
+    let sum = 0;
+    let amp = 0.5;
+    let norm = 0;
+    let f = 1;
+    for (let i = 0; i < oct; i++) {
+      sum += amp * vnoise(x * f, y * f, seed + i * 1013);
+      norm += amp;
+      amp *= 0.5;
+      f *= 2.03;
+    }
+    return sum / norm;
+  }
+
+  // Local (unit-radius, tilted) -> scene pixels.
+  function lx(qx, qy) { return CX + CT * qx * RX - ST * qy * RY; }
+  function ly(qx, qy) { return CY + ST * qx * RX + CT * qy * RY; }
+
+  function shadowEdge(ang) {
+    let edge = 1.0 + 0.020 * Math.sin(3.0 * ang + 0.7) + 0.011 * Math.sin(5.0 * ang - 1.4) + 0.006 * Math.sin(2.0 * ang + 2.1);
+    const cx = Math.cos(ang);
+    const cy = Math.sin(ang);
+    edge += 0.030 * smoothstep(-0.10, 0.90, cx) * (1.0 - 0.35 * Math.abs(cy));
+    edge -= 0.012 * (1.0 - smoothstep(-0.90, 0.10, cx));
+    return edge;
+  }
+
+  function shadowSDQ(qx, qy) {
+    const r = Math.sqrt(qx * qx + qy * qy);
+    if (r < 1e-5) return -1.0;
+    const ang = Math.atan2(qy, qx);
+    return r / shadowEdge(ang) - 1.0;
+  }
+
+  function shadowSD(x, y) {
+    const dx = x - CX;
+    const dy = y - CY;
+    const qx = (CT * dx + ST * dy) / RX;
+    const qy = (-ST * dx + CT * dy) / RY;
+    return shadowSDQ(qx, qy);
+  }
+
+  function crescentW(phi) {
+    const d1 = wrapPi(phi - 0.86 * PI);
+    const d2 = wrapPi(phi - 0.48 * PI);
+    const d3 = wrapPi(phi - 1.23 * PI);
+    const main = Math.exp(-(d1 * d1) / (2 * 0.50 * 0.50));
+    const lower = 0.38 * Math.exp(-(d2 * d2) / (2 * 0.29 * 0.29));
+    const upper = 0.24 * Math.exp(-(d3 * d3) / (2 * 0.23 * 0.23));
+    return main + lower + upper;
+  }
+
+  // Shared light envelope for the moving fan texture and orbiting particles.
+  function fanFieldQ(qx, qy) {
+    const sF = (-qx - 0.96) / 2.48;
+    if (sF <= 0.0 || sF >= 1.0) return 0;
+    const env = smoothstep(0.015, 0.15, sF) * (1.0 - smoothstep(0.84, 1.0, sF));
+    const hw = 0.052 + 0.540 * Math.pow(1.0 - sF, 1.30);
+    const cyF = 0.030 + 0.050 * sF;
+    const v = (qy - cyF) / hw;
+    return env * Math.exp(-2.35 * v * v);
+  }
+
+  // Integrated differential orbit angle for a particle drifting inward at a
+  // constant rate from r0 to r0-drop during `life` seconds, sampled at `age`.
+  function orbitAdvance(r0, drop, life, age) {
+    if (drop < 1e-4) return life * age * OMEGA_K * Math.pow(r0, -1.5);
+    const rEnd = r0 - drop * age;
+    return life * OMEGA_K * (2 / drop) * (1 / Math.sqrt(rEnd) - 1 / Math.sqrt(r0));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Cached sprites
+  // ---------------------------------------------------------------------------
+  function makeDot(size) {
+    const c = document.createElement('canvas');
+    c.width = c.height = size;
+    const g = c.getContext('2d');
+    const r = size * 0.5;
+    const grd = g.createRadialGradient(r, r, 0, r, r, r);
+    grd.addColorStop(0.0, 'rgba(255,255,255,1)');
+    grd.addColorStop(0.22, 'rgba(255,255,255,0.92)');
+    grd.addColorStop(0.50, 'rgba(255,255,255,0.34)');
+    grd.addColorStop(0.80, 'rgba(255,255,255,0.07)');
+    grd.addColorStop(1.0, 'rgba(255,255,255,0)');
+    g.fillStyle = grd;
+    g.fillRect(0, 0, size, size);
+    return c;
+  }
+
+  function makeHot(size) {
+    const c = document.createElement('canvas');
+    c.width = c.height = size;
+    const g = c.getContext('2d');
+    const r = size * 0.5;
+    const grd = g.createRadialGradient(r, r, 0, r, r, r);
+    grd.addColorStop(0.0, 'rgba(255,255,255,1)');
+    grd.addColorStop(0.10, 'rgba(255,255,255,1)');
+    grd.addColorStop(0.24, 'rgba(255,255,255,0.62)');
+    grd.addColorStop(0.48, 'rgba(255,255,255,0.20)');
+    grd.addColorStop(0.76, 'rgba(255,255,255,0.045)');
+    grd.addColorStop(1.0, 'rgba(255,255,255,0)');
+    g.fillStyle = grd;
+    g.fillRect(0, 0, size, size);
+    return c;
+  }
+
+  function makeSpark(size) {
+    const c = document.createElement('canvas');
+    c.width = c.height = size;
+    const g = c.getContext('2d');
+    const r = size * 0.5;
+    g.globalCompositeOperation = 'lighter';
+    const grd = g.createRadialGradient(r, r, 0, r, r, r);
+    grd.addColorStop(0.0, 'rgba(255,255,255,1)');
+    grd.addColorStop(0.13, 'rgba(255,255,255,0.95)');
+    grd.addColorStop(0.32, 'rgba(255,255,255,0.30)');
+    grd.addColorStop(0.62, 'rgba(255,255,255,0.06)');
+    grd.addColorStop(1.0, 'rgba(255,255,255,0)');
+    g.fillStyle = grd;
+    g.fillRect(0, 0, size, size);
+    // Four thin diffraction rays, kept quiet.
+    const ray = g.createLinearGradient(r, 0, r, size);
+    ray.addColorStop(0.0, 'rgba(255,255,255,0)');
+    ray.addColorStop(0.5, 'rgba(255,255,255,0.72)');
+    ray.addColorStop(1.0, 'rgba(255,255,255,0)');
+    g.fillStyle = ray;
+    g.fillRect(r - 0.65, 0, 1.3, size);
+    g.fillRect(0, r - 0.65, size, 1.3);
+    return c;
+  }
+
+  // Grainy, irregular radial dust puff. Many of these are stacked additively
+  // at very low alpha to make drifting organic clouds.
+  function makePuff(size, seed) {
+    const c = document.createElement('canvas');
+    c.width = c.height = size;
+    const g = c.getContext('2d');
+    const img = g.createImageData(size, size);
+    const d = img.data;
+    const inv = 1 / (size * 0.5);
+    for (let y = 0; y < size; y++) {
+      const dy = (y + 0.5) * inv - 1;
+      for (let x = 0; x < size; x++) {
+        const dx = (x + 0.5) * inv - 1;
+        const r2 = dx * dx + dy * dy;
+        let v = 0;
+        if (r2 < 1.0) {
+          const env = Math.pow(1.0 - r2, 1.7);
+          const wx = dx * 2.1 + 3.7 + seed * 1.31;
+          const wy = dy * 2.1 - 1.9 + seed * 0.73;
+          const w1 = fbm(wx, wy, 2, 1700 + seed * 97);
+          const w2 = fbm(dx * 4.6 + w1 * 1.7 + seed * 2.3, dy * 4.6 - w1 * 1.2 - seed, 3, 2900 + seed * 53);
+          const wisp = 0.34 + 0.66 * Math.pow(clamp(1.0 - Math.abs(2.0 * w2 - 1.0), 0, 1), 1.2);
+          const grain = 0.70 + 0.30 * vnoise(dx * 18.0 + seed * 5.1, dy * 18.0 + seed * 2.7, 4400 + seed);
+          v = clamp(env * wisp * grain * 1.35, 0, 1);
+        }
+        const i = (y * size + x) * 4;
+        d[i] = 255;
+        d[i + 1] = 255;
+        d[i + 2] = 255;
+        d[i + 3] = (v * 255) | 0;
+      }
+    }
+    g.putImageData(img, 0, 0);
+    return c;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Precompute density in radius / arc length, never in the base painting.
+  // Only the lit pixels need a pair of interpolated reads per frame.
+  function createFan(seed) {
+    const layer = document.createElement('canvas');
+    const left = 60, top = 174;
+    layer.width = 480;
+    layer.height = 350;
+    const ctx = layer.getContext('2d');
+    const pixels = ctx.createImageData(layer.width, layer.height);
+    const data = pixels.data;
+    const stride = 768, scale = 110, columns = 400;
+    const texture = new Float32Array(columns * stride);
+    for (let x = 0; x < columns; x++) {
+      const r = 1 + x / 140;
+      for (let y = 0; y < stride; y++) {
+        const u = (r - 0.96) * (6.4 / 2.48);
+        const v = (y - stride / 2) / scale * (4.1 + 2 * r);
+        const warp = (fbm(u * 0.52 + 8, v * 0.55 + 3, 2, 3037) - 0.5) * 0.85;
+        const n1 = fbm(u + warp + 2, v + 7, 3, 4051);
+        const n2 = fbm(u * 2.34 - warp * 0.8, v * 2.34 + 1.5, 2, 5077);
+        const lane = smoothstep(0.29, 0.73, n1);
+        const ridge = Math.pow(1 - Math.abs(2 * n2 - 1), 2.3);
+        const grain = hash2(x, y, seed);
+        texture[x * stride + y] = (0.82 * lane + 0.44 * ridge) *
+          (0.87 + 0.26 * grain) + (grain > 0.987 ? 0.25 : 0);
+      }
+    }
+
+    const index = [], coord = [], rate = [], light = [];
+    for (let y = 0; y < layer.height; y++) {
+      const dy = top + y + 0.5 - CY;
+      for (let x = 0; x < layer.width; x++) {
+        const dx = left + x + 0.5 - CX;
+        const qx = (CT * dx + ST * dy) / RX;
+        const qy = (-ST * dx + CT * dy) / RY;
+        const mask = fanFieldQ(qx, qy);
+        if (mask < 0.001 || Math.abs(qy) >= 1.10) continue;
+        const r = Math.sqrt(qx * qx + qy * qy);
+        if (r <= 1.005) continue;
+        const p = (y * layer.width + x) * 4;
+        data[p + 3] = 255;
+        index.push(p);
+        const column = Math.round((r - 1) * 140);
+        coord.push(column * stride + stride / 2 + scale * r * Math.atan2(qy, -qx));
+        rate.push(scale * r * OMEGA_K * Math.pow(r, -1.5));
+        light.push(mask * (1.10 - 0.70 * (-qx - 0.96) / 2.48) * 0.88 * 1.62);
+      }
+    }
+
+    function sample(z) {
+      const j = Math.floor(z);
+      return texture[j] + (texture[j + 1] - texture[j]) * (z - j);
+    }
+    function draw(target, t) {
+      // Backtrace with the same Keplerian speed as the Canvas orbit layer.
+      // The offset is constant for each reference time. The strip has room
+      // for the full wedge, twelve seconds of travel and either offset.
+      const k = Math.floor(t / 12);
+      const dt = t - k * 12;
+      const w = smoothstep(0, 12, dt);
+      const gain = 1 / Math.sqrt(1 - 2 * w * (1 - w));
+      const a = (hash2(k, 0, seed) - 0.5) * 220;
+      const b = (hash2(k + 1, 0, seed) - 0.5) * 220;
+      for (let i = 0; i < index.length; i++) {
+        const z = coord[i] - rate[i] * dt;
+        const d0 = sample(z + a);
+        const d1 = sample(z + rate[i] * 12 + b);
+        const d = Math.max(0, 0.54 + gain * (d0 + w * (d1 - d0) - 0.54));
+        const p = index[i];
+        data[p] = data[p + 1] = data[p + 2] = 255 * (1 - Math.exp(-light[i] * d));
+      }
+      ctx.putImageData(pixels, 0, 0);
+      // Screen combines the two exponential tone maps as 1-exp(-(base+fan)).
+      target.globalCompositeOperation = 'screen';
+      target.drawImage(layer, left, top);
+    }
+    return { draw, dispose() { layer.width = layer.height = 0; } };
+  }
+
+  // Static base painting: procedural dust clouds, crescent, broken arcs
+  // ---------------------------------------------------------------------------
+  function buildBase(seed) {
+    // Work at 960 x 600, then let smoothing lift it to the 1280 x 800 scene.
+    const BW = 960;
+    const BH = 600;
+    const field = document.createElement('canvas');
+    field.width = BW;
+    field.height = BH;
+    const fg = field.getContext('2d');
+    if (!fg) throw new Error('Canvas 2D fallback: field context unavailable');
+    const img = fg.createImageData(BW, BH);
+    const data = img.data;
+
+    // Broken lensed arcs: two families with different aspect so they never
+    // read as one set of concentric ovals.
+    function ring(r, amp, width, seedA, f1, f2, p1, p2) {
+      return { r: r, amp: amp, w: width, seedA: seedA, f1: f1, f2: f2, p1: p1, p2: p2 };
+    }
+    const tight = [
+      ring(1.050, 0.20, 0.0050, 11, 4, 7, 0.30, 1.70),
+      ring(1.095, 0.25, 0.0060, 23, 5, 9, 1.90, 0.40),
+      ring(1.150, 0.21, 0.0065, 37, 3, 8, 4.10, 2.80),
+      ring(1.215, 0.19, 0.0070, 41, 6, 10, 2.50, 5.10),
+      ring(1.295, 0.16, 0.0075, 53, 4, 7, 0.80, 3.60),
+      ring(1.390, 0.14, 0.0085, 67, 5, 11, 5.40, 1.10),
+      ring(1.505, 0.12, 0.0090, 71, 3, 6, 3.30, 4.70),
+      ring(1.650, 0.10, 0.0100, 83, 7, 10, 1.20, 5.90),
+      ring(1.830, 0.082, 0.0105, 97, 4, 9, 4.60, 0.20),
+      ring(2.060, 0.062, 0.0115, 103, 6, 8, 2.20, 3.90)
+    ];
+    const wide = [
+      ring(1.300, 0.090, 0.0100, 113, 3, 5, 0.50, 2.30),
+      ring(1.500, 0.076, 0.0110, 127, 4, 7, 3.70, 0.90),
+      ring(1.750, 0.060, 0.0120, 131, 3, 6, 5.20, 2.10),
+      ring(2.050, 0.046, 0.0130, 149, 5, 9, 1.60, 4.40),
+      ring(2.400, 0.035, 0.0140, 157, 4, 8, 4.30, 1.30),
+      ring(2.800, 0.026, 0.0155, 163, 6, 10, 2.70, 5.60),
+      ring(3.250, 0.018, 0.0170, 173, 3, 7, 0.90, 3.20)
+    ];
+
+    function arcsFamily(list, asp, rA, phiA, x, y, ySeed) {
+      const cs = Math.cos(phiA);
+      const sn = Math.sin(phiA);
+      // Strongest above and below the hole; right-side arcs break up first.
+      const tb = 0.42 + 0.58 * Math.pow(Math.abs(sn), 1.10);
+      const side = 0.36 + 0.30 * cs + 0.30 * Math.abs(sn);
+      let sum = 0;
+      for (let k = 0; k < list.length; k++) {
+        const rg = list[k];
+        const d = rA - rg.r;
+        const reach = 0.062 + rg.w * 5;
+        if (d > reach || d < -reach) continue;
+        const wob = 0.025 * Math.sin(3.0 * phiA + rg.p1) + 0.013 * Math.sin(5.0 * phiA + rg.p2);
+        const wLoc = rg.w * (0.55 + 0.85 * vnoise(cs * 5.1 + rg.seedA, sn * 5.1 - rg.seedA, ySeed + k));
+        const band = Math.exp(-Math.pow((d - wob) / wLoc, 2));
+        // Integer angular frequencies keep the pattern seamless at phi = +-PI.
+        const g1 = 0.44 + 0.46 * Math.sin(rg.f1 * phiA + rg.p1 + 0.75 * Math.sin(3.0 * phiA + rg.p2));
+        const g2 = 0.30 * Math.sin(rg.f2 * phiA + rg.p2);
+        const gateA = smoothstep(0.34, 0.88, g1 + g2);
+        if (gateA <= 0.004) continue;
+        const brk = 0.35 + 0.65 * vnoise(cs * 4.3 + rg.seedA * 0.7, sn * 4.3 + rg.seedA * 0.3, ySeed + 31 + k);
+        sum += rg.amp * band * gateA * (0.30 + 0.70 * brk);
+      }
+      return sum * tb * side;
+    }
+
+    const grainSeed = (seed ^ 0x2F6E2B1) >>> 0;
+    let ptr = 0;
+    for (let py = 0; py < BH; py++) {
+      const y = (py + 0.5) * (SCENE_H / BH);
+      const dy = y - CY;
+      for (let px = 0; px < BW; px++) {
+        const x = (px + 0.5) * (SCENE_W / BW);
+        const dx = x - CX;
+        const qx = (CT * dx + ST * dy) / RX;
+        const qy = (-ST * dx + CT * dy) / RY;
+        const r2 = qx * qx + qy * qy;
+        const rho = Math.sqrt(r2);
+        let L = 0;
+
+        if (rho > 1.005) {
+          const phi = Math.atan2(qy, qx);
+          const cw = crescentW(phi);
+
+          // ---- Swirling crescent cloud + bright hugging rim ---------------
+          if (cw > 0.004 && rho < 2.15) {
+            const angS = phi - 0.68 * Math.log(rho > 0.5 ? rho : 0.5);
+            const sx = Math.cos(angS) * rho;
+            const sy = Math.sin(angS) * rho;
+            const n1 = fbm(sx * 3.1 + 5.0, sy * 3.1 - 1.7, 3, 1009);
+            const n2 = fbm(sx * 7.4 + n1 * 1.9, sy * 7.4 - n1 * 1.4, 3, 2027);
+            const ridge = Math.pow(1.0 - Math.abs(2.0 * n2 - 1.0), 2.8);
+            const cloud = (0.36 + 0.64 * ridge) * (0.58 + 0.55 * n1);
+            const dr = rho - 1.0;
+            const rimCore = Math.exp(-Math.pow((rho - 1.058) / 0.038, 2));
+            const rimMid = Math.exp(-Math.pow((dr - 0.088) / 0.095, 2));
+            const halo = Math.exp(-Math.pow((rho - 1.19) / 0.30, 2));
+            const cres = cw * (0.96 * rimCore + 0.58 * rimMid + 0.13 * halo) * cloud;
+            L += cres * 1.16;
+          }
+
+          // ---- Broken lensed arcs around the shadow ------------------------
+          const rA1 = Math.sqrt(qx * qx / (1.30 * 1.30) + qy * qy);
+          L += arcsFamily(tight, 1.30, rA1, Math.atan2(qy, qx / 1.30), x, y, 6101) * 0.80;
+          const rA2 = Math.sqrt(qx * qx / (1.74 * 1.74) + qy * qy);
+          L += arcsFamily(wide, 1.74, rA2, Math.atan2(qy, qx / 1.74), x, y, 7207) * 0.64;
+
+          // ---- Faint organic plasma haze, biased toward the lit left -------
+          if (rho > 1.03 && rho < 4.2) {
+            const angT = phi - 1.15 * Math.log(rho > 0.5 ? rho : 0.5);
+            const tx = Math.cos(angT) * rho;
+            const ty = Math.sin(angT) * rho;
+            const a1 = fbm(tx * 1.55 + 4.2, ty * 1.55 + 9.1, 3, 8209);
+            const a2 = fbm(tx * 3.2 + a1 * 1.8, ty * 3.2 - a1 * 1.3, 3, 9311);
+            const ridge = Math.pow(1.0 - Math.abs(2.0 * a2 - 1.0), 4.2);
+            const env = smoothstep(1.04, 1.30, rho) * (1.0 - smoothstep(2.10, 3.55, rho));
+            const bias = 0.10 + 0.90 * Math.exp(-Math.pow(wrapPi(phi - PI) / 1.15, 2)) +
+              0.20 * Math.pow(Math.abs(Math.sin(phi)), 2.6);
+            const wisp = clamp((a1 - 0.36) / 0.44, 0, 1) * (0.20 + 0.80 * ridge);
+            L += env * bias * wisp * 0.150;
+          }
+        }
+
+        // Tone map + restrained grain. Below the floor stays pure #000000.
+        let v = 0;
+        if (L > 0.004) {
+          v = 1.0 - Math.exp(-L * 1.62);
+          const grain = (hash2(px, py, grainSeed) - 0.5) * (0.016 + 0.050 * Math.sqrt(v));
+          v = clamp(v + grain, 0, 1);
+          if (v < 0.006) v = 0;
+        }
+        const g8 = (v * 255 + 0.5) | 0;
+        data[ptr] = g8;
+        data[ptr + 1] = g8;
+        data[ptr + 2] = g8;
+        data[ptr + 3] = 255;
+        ptr += 4;
+      }
+    }
+    fg.putImageData(img, 0, 0);
+
+    // Lift to the 1280 x 800 scene and add crisp micro dust + static stars.
+    const base = document.createElement('canvas');
+    base.width = SCENE_W;
+    base.height = SCENE_H;
+    const bg = base.getContext('2d');
+    if (!bg) throw new Error('Canvas 2D fallback: base context unavailable');
+    bg.fillStyle = '#000000';
+    bg.fillRect(0, 0, SCENE_W, SCENE_H);
+    bg.imageSmoothingEnabled = true;
+    bg.imageSmoothingQuality = 'high';
+    bg.drawImage(field, 0, 0, SCENE_W, SCENE_H);
+
+    const rng = mulberry32((seed ^ 0x77E1D057) >>> 0);
+    const dot = makeDot(16);
+    const hot = makeHot(24);
+    const spark = makeSpark(32);
+
+    bg.globalCompositeOperation = 'lighter';
+
+    // Preserve the seeded star/cloud sequence. Fan grain now lives in createFan.
+    for (let i = 0; i < 2600; i++) {
+      let x;
+      let y;
+      const cat = rng();
+      if (cat < 0.58) {
+        const th = CRESCENT_PEAK + gaussClamped(rng, 1.9) * 0.62;
+        const rho = 1.035 + 0.72 * Math.pow(rng(), 2.0);
+        x = lx(rho * Math.cos(th), rho * Math.sin(th));
+        y = ly(rho * Math.cos(th), rho * Math.sin(th));
+      } else if (cat < 0.86) {
+        const s = 0.06 + 0.86 * rng();
+        const lane = rng() < 0.6 ? FAN_LANES[(rng() * FAN_LANES.length) | 0] : 0.0;
+        const v = clamp(lane * (0.20 + 0.80 * (1 - s)) + gaussClamped(rng, 1.8) * (0.055 + 0.22 * (1 - s)), -1.0, 1.0);
+        const om = 1.0 - Math.pow(s, 1.3);
+        const sp = Math.pow(s, 1.3);
+        const qx = -1.02 * om - 1.34 * 3 * om * om * sp * 0 - s * 2.42;
+        const qy = 0.04 + v * (0.08 + 0.56 * om);
+        x = lx(qx, qy);
+        y = ly(qx, qy);
+      } else {
+        const th = rng() * TAU;
+        const asp = 1.35 + 0.45 * rng();
+        const rA = 1.10 + 1.9 * Math.pow(rng(), 1.15);
+        x = lx(asp * rA * Math.cos(th), rA * Math.sin(th));
+        y = ly(asp * rA * Math.cos(th), rA * Math.sin(th));
+      }
+      if (x < 2 || x > SCENE_W - 2 || y < 2 || y > SCENE_H - 2) continue;
+      if (shadowSD(x, y) < 0.02) continue;
+      const sz = 1.0 + 1.6 * rng();
+      bg.globalAlpha = 0.07 + 0.24 * Math.pow(rng(), 1.6);
+      const sprite = rng() < 0.2 ? hot : dot;
+      if (cat < 0.58 || cat >= 0.86) {
+        bg.drawImage(sprite, x - sz * 0.5, y - sz * 0.5, sz, sz);
+      }
+    }
+
+    // Sparse distant stars, top-weighted, never inside the shadow.
+    for (let i = 0; i < 360; i++) {
+      const x = rng() * SCENE_W;
+      const y = rng() < 0.68 ? rng() * SCENE_H * 0.72 : rng() * SCENE_H;
+      if (shadowSD(x, y) < 0.08) continue;
+      const r = rng();
+      const sz = r > 0.94 ? 3.2 + 2.2 * rng() : 1.0 + 1.5 * rng();
+      bg.globalAlpha = 0.10 + 0.42 * Math.pow(rng(), 1.8);
+      bg.drawImage(r > 0.86 ? spark : (r > 0.45 ? hot : dot), x - sz * 0.5, y - sz * 0.5, sz, sz);
+    }
+    bg.globalAlpha = 1;
+    bg.globalCompositeOperation = 'source-over';
+    return base;
+  }
+
+  // Pure-black shadow overlay: opaque interior, short feathered outer edge.
+  function buildShadowMask() {
+    const c = document.createElement('canvas');
+    c.width = SCENE_W;
+    c.height = SCENE_H;
+    const g = c.getContext('2d');
+    const img = g.createImageData(SCENE_W, SCENE_H);
+    const d = img.data;
+    let ptr = 0;
+    for (let y = 0; y < SCENE_H; y++) {
+      const dy = y + 0.5 - CY;
+      for (let x = 0; x < SCENE_W; x++) {
+        const dx = x + 0.5 - CX;
+        const qx = (CT * dx + ST * dy) / RX;
+        const qy = (-ST * dx + CT * dy) / RY;
+        const sd = shadowSDQ(qx, qy);
+        let a = 0;
+        if (sd < 0.030) a = 1.0 - smoothstep(-0.006, 0.030, sd);
+        d[ptr] = 0;
+        d[ptr + 1] = 0;
+        d[ptr + 2] = 0;
+        d[ptr + 3] = (a * 255 + 0.5) | 0;
+        ptr += 4;
+      }
+    }
+    g.putImageData(img, 0, 0);
+    return c;
+  }
+
+  // Clip region: everything in the frame except the exact black shadow.
+  function buildOutsideClip() {
+    const rect = new Path2D();
+    rect.rect(0, 0, SCENE_W, SCENE_H);
+    const inner = new Path2D();
+    const N = 280;
+    for (let i = 0; i < N; i++) {
+      const ang = (i / N) * TAU;
+      const e = shadowEdge(ang);
+      const x = lx(e * Math.cos(ang), e * Math.sin(ang));
+      const y = ly(e * Math.cos(ang), e * Math.sin(ang));
+      if (i === 0) inner.moveTo(x, y);
+      else inner.lineTo(x, y);
+    }
+    inner.closePath();
+    rect.addPath(inner);
+    return rect;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Engine factory
+  // ---------------------------------------------------------------------------
+  function create(canvas, options) {
+    if (!canvas || typeof canvas.getContext !== 'function') {
+      throw new Error('EventHorizonFallback.create needs a canvas element');
+    }
+    const opts = options || {};
+    const doc = (typeof document !== 'undefined') ? document : canvas.ownerDocument;
+    if (!doc) throw new Error('EventHorizonFallback.create needs a document');
+
+    let density = +opts.density;
+    if (!isFinite(density)) density = 1;
+    density = clamp(density, 0.12, 1.6);
+    const seed = (opts.seed === undefined ? 0x45564F48 : (opts.seed >>> 0)) >>> 0;
+
+    const outCtx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+    if (!outCtx) throw new Error('Canvas 2D context is unavailable');
+
+    const perf = global.performance;
+    const tStart = (perf && typeof perf.now === 'function') ? perf.now() : 0;
+
+    let disposed = false;
+    let outW = 3840;
+    let outH = 2400;
+    let fitX = 0;
+    let fitY = 0;
+    let fitW = 3840;
+    let fitH = 2400;
+
+    const scene = doc.createElement('canvas');
+    scene.width = SCENE_W;
+    scene.height = SCENE_H;
+    const sctx = scene.getContext('2d', { alpha: false, desynchronized: true });
+    if (!sctx) throw new Error('Canvas 2D scene context is unavailable');
+
+    // Cached sprites.
+    const sprDot = makeDot(16);
+    const sprHot = makeHot(28);
+    const sprSpark = makeSpark(44);
+    const sprPuffA = makePuff(128, 1);
+    const sprPuffB = makePuff(128, 2);
+    const sprPuffC = makePuff(128, 3);
+    const SPRITES = [sprDot, sprHot, sprSpark];   // 0 dot, 1 hot, 2 spark
+    const PUFFS = [sprPuffA, sprPuffB, sprPuffC];
+
+    // Reuse the same bounded seeds for the flash and the ejected dust.
+    const randomFX=mulberry32(seed^0xb827);
+    const debris=new Float32Array(1200*3);
+    for(let i=0;i<debris.length;i++) debris[i]=randomFX();
+    function expose(f,t) {
+      sctx.save(); sctx.globalCompositeOperation='lighter';
+      sctx.strokeStyle='white';
+      for(let i=0;i<210;i++) {
+        const j=i*3, r=1.06+debris[j]*debris[j]*1.67;
+        const angle=debris[j+1]*TAU-t*OMEGA_K*Math.pow(r,-1.5);
+        const len=f.trail*(0.17+1.47*f.trail)*(.38+debris[j+2])/Math.pow(r,1.5);
+        sctx.globalAlpha=f.trail*(0.04+0.26*crescentW(angle));
+        sctx.lineWidth=0.35+debris[j+2]*0.85;
+        sctx.beginPath(); sctx.ellipse(CX,CY,r*RX,r*RY,TILT,angle,angle+len); sctx.stroke();
+      }
+      sctx.restore();
+    }
+    // Warp the live dust, rim and fan together by inverting the same radial
+    // polynomial as WebGL. Tabulate by distance to avoid per-pixel trig.
+    const warp=document.createElement('canvas');
+    warp.width=640; warp.height=400;
+    const wctx=warp.getContext('2d',{alpha:false,willReadFrequently:true});
+    const field=wctx.createImageData(640,400);
+    const xx=new Float32Array(3072),yy=new Float32Array(3072);
+    function warpDisc(f) {
+      const c=f.collapse, A=1-c*(1.40-0.45*c), B=c*(0.340*(1-c)+0.007);
+      const strength=smoothstep(0,0.027,c);
+      const gain=1-0.84*smoothstep(0,0.48,f.cloud);
+      for(let i=0;i<3072;i++) {
+        const d=(i+0.5)/512,r=2*d/(A+Math.sqrt(A*A+4*B*d));
+        const angle=(2.35+10.45*c)*c/(0.37+r*Math.sqrt(r))*(1-2*f.curl)+4*TAU*f.curl;
+        xx[i]=Math.cos(angle)*r/d; yy[i]=Math.sin(angle)*r/d;
+      }
+      wctx.drawImage(scene,0,0,640,400);
+      const source=wctx.getImageData(0,0,640,400).data,dest=field.data;
+      let j=0;
+      for(let y=0;y<400;y++) {
+        const dy=2*y+1-CY;
+        for(let x=0;x<640;x++,j+=4) {
+          const dx=2*x+1-CX;
+          const u=(CT*dx+ST*dy)/RX,v=(-ST*dx+CT*dy)/RY;
+          const b=(512*Math.sqrt(u*u+v*v))|0;
+          const qx=xx[b]*u-yy[b]*v,qy=xx[b]*v+yy[b]*u;
+          const sx=0.5*lx(qx,qy)-0.5,sy=0.5*ly(qx,qy)-0.5;
+          let a=0;
+          if(sx>=0 && sx<639 && sy>=0 && sy<399) {
+            const ix=sx|0,iy=sy|0,tx=sx-ix,ty=sy-iy,k=(iy*640+ix)*4;
+            a=(1-ty)*((1-tx)*source[k]+tx*source[k+4])+ty*((1-tx)*source[k+2560]+tx*source[k+2564]);
+          }
+          dest[j]=dest[j+1]=dest[j+2]=a*gain; dest[j+3]=255;
+        }
+      }
+      wctx.putImageData(field,0,0);
+      // Blend into the original, still-live scene before it is presented.
+      // Never clear or reuse the submitted canvas as a second pass.
+      sctx.globalCompositeOperation='source-over';
+      sctx.globalAlpha=strength;
+      sctx.drawImage(warp,0,0,SCENE_W,SCENE_H);
+      sctx.globalAlpha=1;
+    }
+    // A finite beam with a bright narrow spine, rendered only at impact.
+    function ray(angle,len,width,bend,energy) {
+      sctx.save(); sctx.rotate(angle);
+      sctx.globalAlpha=Math.min(1,energy);
+      sctx.beginPath(); sctx.moveTo(0,-width);
+      sctx.quadraticCurveTo(0.29*len,0.72*bend-width,len,bend);
+      sctx.quadraticCurveTo(0.29*len,0.72*bend+width,0,width);
+      sctx.closePath(); sctx.fill();
+      sctx.restore();
+    }
+    function eruption(f) {
+      const age=Math.max(0,f.nova-2.65),spread=f.cloud;
+      const pressure=smoothstep(1.93,2.65,f.nova)*Math.exp(-7*age);
+      const spark=smoothstep(2.61,2.65,f.nova);
+      const impact=smoothstep(0,0.009,age)*Math.exp(-7.1*age);
+      const alive=smoothstep(0,0.18,age)*(1-smoothstep(5.55,8.55,f.nova));
+      sctx.save(); sctx.translate(CX,CY); sctx.rotate(TILT);
+      sctx.globalCompositeOperation='lighter';
+      const size=134+650*impact;
+      sctx.globalAlpha=Math.min(1,pressure+impact); sctx.drawImage(sprHot,-size/2,-size/2,size,size);
+      sctx.fillStyle='#fff'; sctx.strokeStyle='#fff';
+      if(spark>0 && age<1.07) {
+        const front=68+Math.min(36000*age,1050);
+        const decay=spark*Math.exp(-4.6*age)*(1-smoothstep(0.74,1.07,age));
+        for(let i=0;i<176;i++) {
+          const j=3*i;
+          const angle=i<8 ? (i===0 || i===1 ? 0 : i<4 ? -1.12 : i<6 ? 0.62 : 1.47)+(i%2)*PI :
+            TAU*debris[j]+age*0.12;
+          const len=front*(i<8 ? (1.08-0.081*i) : (0.18+0.69*debris[j+1]));
+          const w=i<8 ? 4.5-0.35*i : 0.4+1.54*debris[j+2];
+          const bend=(debris[j+1]-0.5)*Math.min(0.21*len,32);
+          const strength=decay*(i<8?1.62:0.18+0.55*debris[j+1]);
+          if(i<8) ray(angle,len,w*5,bend,0.17*strength);
+          ray(angle,len,w,bend,strength);
+        }
+      }
+      sctx.scale(1,0.91);
+      if(age>0 && age<1.6) {
+        const kick=smoothstep(0,0.014,age)*Math.exp(-1.25*age)*(1-smoothstep(0.99,1.6,age));
+        const front=13+1020*(1-Math.exp(-3.54*age));
+        for(let i=0;i<4;i++) {
+          const rear=i>2;
+          const r=rear ? 12+897*(1-Math.exp(-1.89*age)) : front*(i===2?0.956:1);
+          sctx.lineWidth=i===0?1.8:i===1?11:i===2?1.2:3;
+          sctx.globalAlpha=kick*(i===0?0.95:i===1?0.21:0.43);
+          sctx.beginPath(); sctx.ellipse(rear?-0.063*r:0,rear?0:0.026*r,r,r*0.99,0,0,TAU); sctx.stroke();
+        }
+      }
+      const curl=smoothstep(1.86,6.12,age);
+      for(let i=0;i<1200 && alive>0;i++) {
+        const j=3*i,r=0.07+1.55*debris[j],w=debris[j+2];
+        const a=TAU*debris[j+1]-0.24*age-5.8*curl/(0.68+r)+0.3*w;
+        const k=1/(1-0.35*spread*(2*w-1));
+        const radius=530*r*spread*k*(1+0.09*Math.sin(11*a+1.7*age)
+          +0.09*Math.cos(a+0.8)+0.11*(w-0.5)*Math.exp(-age));
+        const x=radius*Math.cos(a),y=radius*Math.sin(a),sz=(1.8+3.8*w)*k;
+        sctx.globalAlpha=alive*(0.22+0.76*w);
+        sctx.drawImage(sprDot,x-sz/2,y-sz/2,sz,sz);
+        if(i<130) {
+          sctx.globalAlpha=alive*(0.08+0.14*w+0.36*w*Math.exp(-1.2*age));
+          sctx.lineWidth=0.7+1.6*w;
+          sctx.beginPath(); sctx.moveTo(x,y);
+          sctx.quadraticCurveTo(x*0.74-y*0.12,y*0.74+x*0.12,x*0.36-y*0.25,y*0.36+x*0.25);
+          sctx.stroke();
+          sctx.globalAlpha=alive*0.15*spread*spread;
+          sctx.drawImage(sprPuffA,x-95*k,y-95*k,190*k,190*k);
+        }
+      }
+      sctx.restore();
+    }
+    const base = buildBase(seed);
+    const fanLayer = createFan(seed);
+    const shadowMask = buildShadowMask();
+    const outsideClip = buildOutsideClip();
+
+    const rng = mulberry32((seed ^ 0x51ED270B) >>> 0);
+
+    // -------------------------------------------------------------------------
+    // Dynamic cloud puffs (all follow the same Keplerian orbits)
+    // -------------------------------------------------------------------------
+    const orbits = [];
+
+    function addOrbitPuff(rhoLo, rhoHi, rhoPow, sizeLo, sizeHi, alphaLo, alphaHi, lifeLo, lifeHi, dropK) {
+      const r0 = rhoLo + (rhoHi - rhoLo) * Math.pow(rng(), rhoPow);
+      const drop = Math.min((r0 - 1.06) * dropK, lifeHi * 0.02 + 0.5);
+      orbits.push({
+        phi0: rng() * TAU,
+        r0: r0,
+        drop: drop,
+        life: lifeLo + (lifeHi - lifeLo) * rng(),
+        phase: rng(),
+        size: sizeLo + (sizeHi - sizeLo) * rng(),
+        alpha: alphaLo + (alphaHi - alphaLo) * rng(),
+        spr: (rng() * 3) | 0,
+        seed: rng(),
+        wob: 0.012 + 0.022 * rng(),
+        sideBias: 0.28 + 0.50 * rng()
+      });
+    }
+
+    const puffTotal = Math.max(24, Math.round(620 * density));
+    for (let i = 0; i < puffTotal; i++) {
+      const pick = rng();
+      if (pick < 0.36) {
+        // Broad outer swirl clouds.
+        addOrbitPuff(1.85, 3.9, 1.25, 78, 164, 0.007, 0.017, 230, 430, 0.55);
+      } else if (pick < 0.66) {
+        // Inner / mid dust clouds.
+        addOrbitPuff(1.22, 2.15, 1.45, 44, 108, 0.012, 0.028, 105, 240, 0.42);
+      } else if (pick < 0.86) {
+        // Fine bright wisps hugging the crescent zone.
+        addOrbitPuff(1.14, 1.72, 1.75, 28, 66, 0.016, 0.037, 80, 175, 0.24);
+      } else {
+        // Fan-lit orbiting puffs: bright while crossing the fixed fan wedge.
+        const r0 = 1.12 + 2.25 * Math.pow(rng(), 2.0);
+        orbits.push({
+          phi0: rng() * TAU,
+          r0: r0,
+          drop: Math.min((r0 - 1.06) * 0.30, 0.16),
+          life: 120 + 130 * rng(),
+          phase: rng(),
+          size: 32 + 46 * rng(),
+          alpha: 0.034 + 0.034 * rng(),
+          spr: (rng() * 3) | 0,
+          seed: rng(),
+          wob: 0.012 + 0.022 * rng(),
+          sideBias: 0.06,
+          fan: true
+        });
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Dust particle groups. Structure-of-arrays typed buffers, built once.
+    // -------------------------------------------------------------------------
+    const rimCount = Math.round(3400 * density);
+    const swirlCount = Math.round(3000 * density);
+    const fanCount = Math.round(2400 * density);
+    const infallCount = Math.round(800 * density);
+    const orbitCount = Math.round(680 * density);
+    const starCount = Math.round(110 * density);
+    const filamentBase = Math.max(6, Math.round(18 * clamp(density + 0.35, 0.5, 1.25)));
+
+    const rim = {
+      n: rimCount, phi0: new Float32Array(rimCount), r0: new Float32Array(rimCount),
+      drop: new Float32Array(rimCount), life: new Float32Array(rimCount), phase: new Float32Array(rimCount),
+      size: new Float32Array(rimCount), alpha: new Float32Array(rimCount), spr: new Uint8Array(rimCount),
+      seed: new Float32Array(rimCount)
+    };
+    for (let i = 0; i < rimCount; i++) {
+      const r0 = 1.045 + 0.50 * Math.pow(rng(), 1.95);
+      rim.r0[i] = r0;
+      rim.phi0[i] = rng() * TAU;
+      rim.drop[i] = Math.min(rng() * 0.13, Math.max(0.004, r0 - 1.032));
+      rim.life[i] = 70 + 115 * rng();
+      rim.phase[i] = rng();
+      const big = rng();
+      rim.size[i] = big > 0.92 ? 3.9 + 1.6 * rng() : (big > 0.68 ? 2.5 + 1.3 * rng() : 1.2 + 1.3 * rng());
+      rim.alpha[i] = 0.58 + 0.42 * rng();
+      rim.spr[i] = big > 0.80 ? 2 : (big > 0.46 ? 1 : 0);
+      rim.seed[i] = rng();
+    }
+
+    const swirl = {
+      n: swirlCount, phi0: new Float32Array(swirlCount), r0: new Float32Array(swirlCount),
+      drop: new Float32Array(swirlCount), life: new Float32Array(swirlCount), phase: new Float32Array(swirlCount),
+      size: new Float32Array(swirlCount), alpha: new Float32Array(swirlCount), spr: new Uint8Array(swirlCount),
+      seed: new Float32Array(swirlCount)
+    };
+    for (let i = 0; i < swirlCount; i++) {
+      const r0 = 1.20 + 2.40 * Math.pow(rng(), 1.55);
+      swirl.r0[i] = r0;
+      let phi;
+      if (rng() < 0.56) {
+        const lane = ((rng() * 8) | 0) * (TAU / 8);
+        phi = lane + 0.72 * (r0 - 1.10) + (rng() - 0.5) * (0.20 + 0.22 / r0);
+      } else {
+        phi = rng() * TAU;
+      }
+      swirl.phi0[i] = phi;
+      swirl.drop[i] = Math.min((r0 - 1.10) * (0.35 + 0.45 * rng()), 0.20 + 0.50 * rng());
+      swirl.life[i] = 140 + 200 * rng();
+      swirl.phase[i] = rng();
+      const big = rng();
+      swirl.size[i] = big > 0.94 ? 3.0 + 1.2 * rng() : (1.05 + 1.65 * rng());
+      swirl.alpha[i] = 0.26 + 0.42 * rng();
+      swirl.spr[i] = big > 0.93 ? 2 : (big > 0.62 ? 1 : 0);
+      swirl.seed[i] = rng();
+    }
+
+    const fan = {
+      n: fanCount, phi0: new Float32Array(fanCount), r0: new Float32Array(fanCount),
+      drop: new Float32Array(fanCount), life: new Float32Array(fanCount), phase: new Float32Array(fanCount),
+      size: new Float32Array(fanCount), alpha: new Float32Array(fanCount), spr: new Uint8Array(fanCount),
+      seed: new Float32Array(fanCount)
+    };
+    for (let i = 0; i < fanCount; i++) {
+      const rho = 1.10 + 2.25 * Math.pow(rng(), 2.15);
+      fan.phi0[i] = rng() * TAU;
+      fan.r0[i] = rho;
+      fan.drop[i] = Math.min(Math.min(0.20, rho - 1.06) * (0.20 + 0.68 * rng()), rho - 1.045);
+      fan.life[i] = 105 + 120 * rng();
+      fan.phase[i] = rng();
+      const big = rng();
+      fan.size[i] = big > 0.92 ? 3.8 + 1.4 * rng() : (big > 0.70 ? 2.4 + 1.1 * rng() : 1.25 + 1.35 * rng());
+      fan.alpha[i] = 0.66 + 0.34 * rng();
+      fan.spr[i] = big > 0.86 ? 2 : (big > 0.50 ? 1 : 0);
+      fan.seed[i] = rng();
+    }
+
+    const infall = {
+      n: infallCount, phi0: new Float32Array(infallCount), r0: new Float32Array(infallCount),
+      drop: new Float32Array(infallCount), life: new Float32Array(infallCount), phase: new Float32Array(infallCount),
+      size: new Float32Array(infallCount), alpha: new Float32Array(infallCount),
+      spr: new Uint8Array(infallCount), seed: new Float32Array(infallCount)
+    };
+    for (let i = 0; i < infallCount; i++) {
+      let r0;
+      const sel = rng();
+      if (sel < 0.24) r0 = 1.14 + 0.41 * rng();
+      else if (sel < 0.74) r0 = 1.55 + 1.00 * rng();
+      else r0 = 2.55 + 1.55 * rng();
+      infall.phi0[i] = rng() * TAU;
+      infall.r0[i] = r0;
+      infall.drop[i] = Math.min(Math.min(0.32, r0 - 1.06) * (0.18 + 0.72 * rng()), r0 - 1.045);
+      infall.life[i] = 95 + 115 * rng();
+      infall.phase[i] = rng();
+      const big = rng();
+      infall.size[i] = big > 0.93 ? 3.0 + 1.2 * rng() : (0.95 + 1.55 * rng());
+      infall.alpha[i] = 0.36 + 0.40 * rng();
+      infall.spr[i] = big > 0.92 ? 2 : (big > 0.60 ? 1 : 0);
+      infall.seed[i] = rng();
+    }
+
+    const orbit = {
+      n: orbitCount, phi0: new Float32Array(orbitCount), r0: new Float32Array(orbitCount),
+      life: new Float32Array(orbitCount), phase: new Float32Array(orbitCount),
+      size: new Float32Array(orbitCount), alpha: new Float32Array(orbitCount), spr: new Uint8Array(orbitCount),
+      seed: new Float32Array(orbitCount)
+    };
+    for (let i = 0; i < orbitCount; i++) {
+      orbit.phi0[i] = rng() * TAU;
+      orbit.r0[i] = rng() < 0.34 ? 1.13 + 0.42 * rng() : 1.68 + 2.2 * Math.pow(rng(), 1.15);
+      orbit.life[i] = 140 + 220 * rng();
+      orbit.phase[i] = rng();
+      orbit.size[i] = 0.95 + 1.6 * rng();
+      orbit.alpha[i] = 0.20 + 0.30 * rng();
+      orbit.spr[i] = rng() < 0.24 ? 1 : 0;
+      orbit.seed[i] = rng();
+    }
+
+    const stars = {
+      n: starCount, x: new Float32Array(starCount), y: new Float32Array(starCount),
+      size: new Float32Array(starCount), alpha: new Float32Array(starCount),
+      twK: new Float32Array(starCount), twPh: new Float32Array(starCount), spr: new Uint8Array(starCount)
+    };
+    for (let i = 0; i < starCount; i++) {
+      let x = 0;
+      let y = 0;
+      for (let guard = 0; guard < 20; guard++) {
+        x = 6 + rng() * (SCENE_W - 12);
+        y = rng() < 0.66 ? (6 + rng() * SCENE_H * 0.70) : (6 + rng() * (SCENE_H - 12));
+        if (shadowSD(x, y) > 0.14) break;
+      }
+      stars.x[i] = x;
+      stars.y[i] = y;
+      const big = rng();
+      stars.size[i] = big > 0.94 ? 4.0 + 1.8 * rng() : 1.2 + 1.8 * rng();
+      stars.alpha[i] = 0.18 + 0.36 * rng();
+      stars.twK[i] = 0.45 + 0.9 * rng();
+      stars.twPh[i] = rng() * TAU;
+      stars.spr[i] = big > 0.88 ? 2 : (big > 0.42 ? 1 : 0);
+    }
+
+    const filaments = [];
+    for (let i = 0; i < filamentBase; i++) {
+      filaments.push({
+        phi0: rng() * TAU,
+        rho: 1.18 + 1.55 * Math.pow(rng(), 1.2),
+        asp: 1.18 + 0.42 * rng(),
+        span: 0.35 + 0.65 * rng(),
+        life: 65 + 80 * rng(),
+        phase: rng(),
+        alpha: 0.15 + 0.19 * rng(),
+        width: 0.72 + 0.72 * rng(),
+        seed: rng()
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // Stats and resize
+    // -------------------------------------------------------------------------
+    const stats = {
+      engine: 'canvas2d',
+      kind: 'canvas2d',
+      logicalWidth: SCENE_W,
+      logicalHeight: SCENE_H,
+      backdropPuffs: orbits.length,
+      rimParticles: rimCount,
+      swirlParticles: swirlCount,
+      fanParticles: fanCount,
+      infallParticles: infallCount,
+      orbitParticles: orbitCount,
+      starParticles: starCount,
+      filamentArcs: filamentBase,
+      particles: rimCount + swirlCount + fanCount + infallCount + orbitCount + starCount +
+        orbits.length,
+      density: Math.round(density * 1000) / 1000,
+      seed: seed,
+      drawsLastFrame: 0,
+      peakDraws: 0,
+      frames: 0,
+      initMs: 0
+    };
+
+    function resize(w, h) {
+      let nw = Math.round(+w);
+      let nh = Math.round(+h);
+      if (!isFinite(nw) || nw < 1) nw = SCENE_W * 2;
+      if (!isFinite(nh) || nh < 1) nh = SCENE_H * 2;
+      if (canvas.width !== nw) canvas.width = nw;
+      if (canvas.height !== nh) canvas.height = nh;
+      outW = nw;
+      outH = nh;
+      const sc = Math.min(nw / SCENE_W, nh / SCENE_H);
+      fitW = SCENE_W * sc;
+      fitH = SCENE_H * sc;
+      fitX = (nw - fitW) * 0.5;
+      fitY = (nh - fitH) * 0.5;
+      outCtx.imageSmoothingEnabled = true;
+      // Bilinear is enough for the soft dust scene and is much faster than
+      // high-quality resampling on the 3840x2400 output canvas.
+      outCtx.imageSmoothingQuality = 'low';
+    }
+
+    // -------------------------------------------------------------------------
+    // render(t): continuous seconds. A reduced readback is used only during collapse/return.
+    // -------------------------------------------------------------------------
+    function render(t,f) {
+      if (disposed) return;
+      let tt = +t;
+      if (!isFinite(tt)) tt = 0;
+
+      stats.frames++;
+      let draws = 0;
+
+      // 1. Black + cached procedural base painting.
+      sctx.globalCompositeOperation = 'source-over';
+      sctx.globalAlpha = 1;
+      sctx.fillStyle = '#000000';
+      sctx.fillRect(0, 0, SCENE_W, SCENE_H);
+      sctx.imageSmoothingEnabled = true;
+      sctx.imageSmoothingQuality = 'low';
+      sctx.drawImage(base, 0, 0);
+      draws++;
+      fanLayer.draw(sctx, tt);
+      draws++;
+
+      // 2. Soft orbiting dust clouds (additive).
+      sctx.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < orbits.length; i++) {
+        const p = orbits[i];
+        let age = (tt / p.life + p.phase) % 1;
+        if (age < 0) age += 1;
+        const env = smoothstep(0, 0.12, age) * (1 - smoothstep(0.84, 1, age));
+        if (env < 0.02) continue;
+        const rho = p.r0 - p.drop * age;
+        if (rho < 1.02) continue;
+        const phi = p.phi0 - orbitAdvance(p.r0, p.drop, p.life, age) +
+          p.wob * Math.sin(3 * p.r0 + p.seed * 31.0 + age * 6.0) * (0.4 + 0.6 * age);
+        const qx = rho * Math.cos(phi);
+        const qy = rho * Math.sin(phi);
+        const x = lx(qx, qy);
+        const y = ly(qx, qy);
+        const half = p.size * 0.5;
+        if (x < -half || x > SCENE_W + half || y < -half || y > SCENE_H + half) continue;
+        const cw = crescentW(phi);
+        const fw = fanFieldQ(qx, qy);
+        const lit = p.fan
+          ? clamp(0.05 + 1.05 * Math.max(fw, 0.55 * cw), 0, 1)
+          : clamp(p.sideBias + (1 - p.sideBias) * Math.max(cw, 0.85 * fw), 0, 1);
+        sctx.globalAlpha = p.alpha * env * lit;
+        sctx.drawImage(PUFFS[p.spr], x - half, y - half, p.size, p.size);
+        draws++;
+      }
+
+      // 3. Clear every trace of cloud light from the event horizon.
+      sctx.globalCompositeOperation = 'source-over';
+      sctx.globalAlpha = 1;
+      sctx.drawImage(shadowMask, 0, 0);
+      draws++;
+
+      // 4. Foreground dust, clipped to the outside of the exact shadow edge.
+      sctx.save();
+      sctx.clip(outsideClip, 'evenodd');
+      sctx.globalCompositeOperation = 'lighter';
+
+      // 4a. Sparse distant twinkling stars.
+      for (let i = 0; i < stars.n; i++) {
+        const al = stars.alpha[i] * (0.58 + 0.42 * Math.sin(stars.twK[i] * tt + stars.twPh[i]));
+        if (al < 0.025) continue;
+        const sz = stars.size[i];
+        sctx.globalAlpha = al;
+        sctx.drawImage(SPRITES[stars.spr[i]], stars.x[i] - sz * 0.5, stars.y[i] - sz * 0.5, sz, sz);
+        draws++;
+      }
+
+      // 4b. Slow lensed orbit specks around the whole shadow.
+      for (let i = 0; i < orbit.n; i++) {
+        let age = (tt / orbit.life[i] + orbit.phase[i]) % 1;
+        if (age < 0) age += 1;
+        const env = smoothstep(0, 0.14, age) * (1 - smoothstep(0.86, 1, age));
+        if (env < 0.03) continue;
+        const phi = orbit.phi0[i] - orbitAdvance(orbit.r0[i], 0, orbit.life[i], age);
+        const cw = crescentW(phi);
+        const al = orbit.alpha[i] * env * (1.0 - 0.58 * clamp(cw, 0, 1)) *
+          (0.84 + 0.16 * Math.sin(3 * phi + orbit.seed[i] * 44 + tt * 0.05));
+        if (al < 0.025) continue;
+        const qx = orbit.r0[i] * Math.cos(phi);
+        const qy = orbit.r0[i] * Math.sin(phi);
+        const x = lx(qx, qy);
+        const y = ly(qx, qy);
+        if (x < -6 || x > SCENE_W + 6 || y < -6 || y > SCENE_H + 6) continue;
+        const sz = orbit.size[i];
+        sctx.globalAlpha = al;
+        sctx.drawImage(SPRITES[orbit.spr[i]], x - sz * 0.5, y - sz * 0.5, sz, sz);
+        draws++;
+      }
+
+      // 4c. Swirling lane dust: differential rotation + slow inward drift.
+      for (let i = 0; i < swirl.n; i++) {
+        let age = (tt / swirl.life[i] + swirl.phase[i]) % 1;
+        if (age < 0) age += 1;
+        const env = smoothstep(0, 0.11, age) * (1 - smoothstep(0.86, 1, age));
+        if (env < 0.03) continue;
+        const rho = swirl.r0[i] - swirl.drop[i] * age;
+        if (rho < 1.06) continue;
+        const adv = orbitAdvance(swirl.r0[i], swirl.drop[i], swirl.life[i], age);
+        const phi = swirl.phi0[i] - adv +
+          0.016 * Math.sin(3 * swirl.r0[i] + swirl.seed[i] * 19 + tt * 0.045) * (0.4 + 0.6 * age);
+        const rNow = rho + 0.014 * Math.sin(4 * phi + swirl.seed[i] * 37 + tt * 0.06);
+        const cw = crescentW(phi);
+        const al = swirl.alpha[i] * env * (0.54 + 0.50 * clamp(cw, 0, 1)) *
+          (0.82 + 0.18 * Math.sin(5 * phi + swirl.seed[i] * 51 + tt * 0.07));
+        if (al < 0.025) continue;
+        const qx = rNow * Math.cos(phi);
+        const qy = rNow * Math.sin(phi);
+        const x = lx(qx, qy);
+        const y = ly(qx, qy);
+        if (x < -8 || x > SCENE_W + 8 || y < -8 || y > SCENE_H + 8) continue;
+        if (shadowSD(x, y) < 0.008) continue;
+        const sz = swirl.size[i];
+        sctx.globalAlpha = Math.min(al, 0.95);
+        sctx.drawImage(SPRITES[swirl.spr[i]], x - sz * 0.5, y - sz * 0.5, sz, sz);
+        draws++;
+      }
+
+      // 4d. Fan-lit orbit dust: Keplerian flow that flares inside the fixed fan.
+      for (let i = 0; i < fan.n; i++) {
+        let age = (tt / fan.life[i] + fan.phase[i]) % 1;
+        if (age < 0) age += 1;
+        const env = smoothstep(0, 0.12, age) * (1 - smoothstep(0.86, 1, age));
+        if (env < 0.025) continue;
+        const rho = fan.r0[i] - fan.drop[i] * age;
+        const phi = fan.phi0[i] - orbitAdvance(fan.r0[i], fan.drop[i], fan.life[i], age) +
+          0.016 * Math.sin(3 * fan.r0[i] + fan.seed[i] * 19 + tt * 0.04);
+        const qx = rho * Math.cos(phi);
+        const qy = rho * Math.sin(phi);
+        const cw = crescentW(phi);
+        const fw = fanFieldQ(qx, qy);
+        const lit = clamp(1.20 * fw + 0.30 * cw, 0, 1);
+        const tw = 0.84 + 0.16 * Math.sin(tt * 1.1 + fan.seed[i] * TAU);
+        const al = fan.alpha[i] * env * (0.06 + 1.0 * lit) * (0.90 + 0.40 * fw) * tw;
+        if (al < 0.03) continue;
+        const x = lx(qx, qy);
+        const y = ly(qx, qy);
+        if (x < -8 || x > SCENE_W + 8 || y < -8 || y > SCENE_H + 8) continue;
+        if (shadowSD(x, y) < 0.008) continue;
+        const sz = fan.size[i] * (0.95 + 0.45 * fw);
+        sctx.globalAlpha = Math.min(al, 0.96);
+        sctx.drawImage(SPRITES[fan.spr[i]], x - sz * 0.5, y - sz * 0.5, sz, sz);
+        draws++;
+      }
+
+      // 4e. Inner disc dust: Keplerian orbit with a small, smooth inward drift.
+      for (let i = 0; i < infall.n; i++) {
+        let age = (tt / infall.life[i] + infall.phase[i]) % 1;
+        if (age < 0) age += 1;
+        const env = smoothstep(0, 0.10, age) * (1 - smoothstep(0.86, 1, age));
+        if (env < 0.03) continue;
+        const rho = infall.r0[i] - infall.drop[i] * age;
+        const phi = infall.phi0[i] - orbitAdvance(infall.r0[i], infall.drop[i], infall.life[i], age) +
+          0.014 * Math.sin(3 * infall.r0[i] + infall.seed[i] * 23 + tt * 0.038);
+        const qx = rho * Math.cos(phi);
+        const qy = rho * Math.sin(phi);
+        const cw = crescentW(phi);
+        const fw = fanFieldQ(qx, qy);
+        const lit = clamp(Math.max(cw, 1.25 * fw), 0, 1);
+        const al = infall.alpha[i] * env * (0.24 + 0.76 * lit) * (0.86 + 0.14 * (1 - age));
+        if (al < 0.025) continue;
+        const x = lx(qx, qy);
+        const y = ly(qx, qy);
+        if (x < -8 || x > SCENE_W + 8 || y < -8 || y > SCENE_H + 8) continue;
+        if (shadowSD(x, y) < 0.010) continue;
+        const sz = infall.size[i] * (0.86 + 0.22 * age);
+        sctx.globalAlpha = Math.min(al, 0.95);
+        sctx.drawImage(SPRITES[infall.spr[i]], x - sz * 0.5, y - sz * 0.5, sz, sz);
+        draws++;
+      }
+
+      // 4f. Dense crescent rim dust: bright, tight to the horizon, orbiting
+      //     faster than the outer clouds, visible mainly on the left side.
+      for (let i = 0; i < rim.n; i++) {
+        let age = (tt / rim.life[i] + rim.phase[i]) % 1;
+        if (age < 0) age += 1;
+        const env = smoothstep(0, 0.10, age) * (1 - smoothstep(0.86, 1, age));
+        if (env < 0.025) continue;
+        const rho = rim.r0[i] - rim.drop[i] * age;
+        const phi = rim.phi0[i] - orbitAdvance(rim.r0[i], rim.drop[i], rim.life[i], age) +
+          0.012 * Math.sin(4 * rim.r0[i] + rim.seed[i] * 29 + age * 5.0);
+        const rNow = rho + 0.008 * Math.sin(5 * phi + rim.seed[i] * 53);
+        const qx = rNow * Math.cos(phi);
+        const qy = rNow * Math.sin(phi);
+        const cw = crescentW(phi);
+        const fw = fanFieldQ(qx, qy);
+        if (cw < 0.035 && fw < 0.03) continue;
+        const lit = clamp(cw + 0.60 * fw, 0, 1);
+        const radialFade = 1.12 - 0.30 * clamp((rho - 1.04) / 0.46, 0, 1);
+        const al = rim.alpha[i] * env * lit * radialFade *
+          (0.84 + 0.16 * Math.sin(7 * phi + rim.seed[i] * 41 + tt * 0.08));
+        if (al < 0.03) continue;
+        const x = lx(qx, qy);
+        const y = ly(qx, qy);
+        if (x < -6 || x > SCENE_W + 6 || y < -6 || y > SCENE_H + 6) continue;
+        if (shadowSD(x, y) < 0.006) continue;
+        const sz = rim.size[i] * (0.92 + 0.10 * Math.sin(3 * phi + rim.seed[i] * 50));
+        sctx.globalAlpha = Math.min(al, 0.98);
+        sctx.drawImage(SPRITES[rim.spr[i]], x - sz * 0.5, y - sz * 0.5, sz, sz);
+        draws++;
+      }
+
+      // 4g. Flowing plasma filament strokes: short arc pieces along lensed
+      //     orbits, each fading at both ends and following differential flow.
+      sctx.strokeStyle = '#ffffff';
+      sctx.lineCap = 'round';
+      const SEG = 7;
+      for (let f = 0; f < filaments.length; f++) {
+        const fl = filaments[f];
+        let age = (tt / fl.life + fl.phase) % 1;
+        if (age < 0) age += 1;
+        const env = smoothstep(0, 0.16, age) * (1 - smoothstep(0.84, 1, age));
+        if (env < 0.03) continue;
+        const baseAng = fl.phi0 - orbitAdvance(fl.rho, 0, fl.life, age);
+        const rWob = fl.rho * (1 + 0.018 * Math.sin(3 * baseAng + fl.seed * 17));
+        sctx.lineWidth = fl.width;
+        for (let k = 0; k < SEG; k++) {
+          const p0 = k / SEG;
+          const p1 = (k + 1) / SEG;
+          const a0 = baseAng + fl.span * p0;
+          const a1 = baseAng + fl.span * p1;
+          const pm = 0.5 * (p0 + p1);
+          const wSeg = Math.sin(PI * p0) * Math.sin(PI * p1) + 0.22 * Math.sin(PI * pm);
+          const al = fl.alpha * env * Math.max(0, wSeg) *
+            (0.70 + 0.30 * Math.sin(PI * pm + fl.seed * 9));
+          if (al < 0.018) continue;
+          sctx.globalAlpha = Math.min(al, 0.55);
+          sctx.beginPath();
+          sctx.moveTo(lx(fl.asp * rWob * Math.cos(a0), rWob * Math.sin(a0)), ly(fl.asp * rWob * Math.cos(a0), rWob * Math.sin(a0)));
+          sctx.lineTo(lx(fl.asp * rWob * Math.cos(a1), rWob * Math.sin(a1)), ly(fl.asp * rWob * Math.cos(a1), rWob * Math.sin(a1)));
+          sctx.stroke();
+          draws++;
+        }
+      }
+
+      sctx.restore();
+
+      if (draws > stats.peakDraws) stats.peakDraws = draws;
+      stats.drawsLastFrame = draws;
+
+      // 5. Letterbox with pure black and lift to the output backing store.
+      outCtx.globalCompositeOperation = 'source-over';
+      outCtx.globalAlpha = 1;
+      outCtx.fillStyle = '#000000';
+      outCtx.fillRect(0, 0, outW, outH);
+      outCtx.imageSmoothingEnabled = true;
+      outCtx.imageSmoothingQuality = 'low';
+      if(f.trail>0) expose(f,tt);
+      if(f.collapse>0) {
+        warpDisc(f);
+        if(f.nova>1.88 && f.nova<8.55) eruption(f);
+      }
+      outCtx.drawImage(scene,fitX,fitY,fitW,fitH);
+    }
+
+    function dispose() {
+      if (disposed) return;
+      disposed = true;
+      scene.width = 0;
+      scene.height = 0;
+      base.width = 0;
+      base.height = 0;
+      warp.width=warp.height=0;
+      fanLayer.dispose();
+      shadowMask.width = 0;
+      shadowMask.height = 0;
+      orbits.length = 0;
+      filaments.length = 0;
+    }
+
+    let cw = canvas.width | 0;
+    let ch = canvas.height | 0;
+    if (cw < 2 || ch < 2) {
+      cw = 3840;
+      ch = 2400;
+    }
+    resize(cw, ch);
+
+    const tEnd = (perf && typeof perf.now === 'function') ? perf.now() : 0;
+    stats.initMs = Math.round((tEnd - tStart) * 10) / 10;
+
+    return {
+      kind: 'canvas2d',
+      render: render,
+      resize: resize,
+      dispose: dispose,
+      stats: stats
+    };
+  }
+
+  global.EventHorizonFallback = {
+    create: create,
+    version: '2.1.0'
+  };
+})(typeof window !== 'undefined' ? window : this);
+
+</script>
+<script>
+/* ---- src/wrapper.js ---- */
+/* EVENT HORIZON — self-contained wrapper: renderer selection, 16:10 fit,
+ * Lively pause/resume, visibility handling and deterministic QA hooks.
+ *
+ * Time is continuous seconds in a one-year period, so flowing dust does not
+ * reset on any short cycle. The scene itself is a pure function of time.
+ */
+(function () {
+  'use strict';
+
+  var W = 3840;
+  var H = 2400;
+  var PERIOD = 31536000; // 365 days
+  var canvas = document.getElementById('horizon');
+
+  var params = new URLSearchParams(window.location.search || '');
+  var forceFallback = params.get('fallback') === '1';
+  var tRaw = params.get('t');
+  var tNum = (tRaw !== null && tRaw !== '') ? Number(tRaw) : NaN;
+  var fixed = isFinite(tNum);
+  var simTime = fixed ? (((tNum % PERIOD) + PERIOD) % PERIOD) : 0;
+
+  var dRaw = params.get('density');
+  var dNum = (dRaw !== null && dRaw !== '') ? Number(dRaw) : NaN;
+  var hasDensity = isFinite(dNum) && dNum > 0;
+  var glDensity = hasDensity ? clamp(dNum, 0.2, 1.2) : 1;
+  var fallbackDensity = hasDensity ? clamp(dNum, 0.15, 0.6) : 0.3;
+  var fallbackBackdropDensity = 0.75;
+
+  var engine = null;
+  var mode = 'none';
+  var rendererName = '';
+  var hidden = false;
+  var away = false;
+  var contextLost = false;
+  var stopped = true;
+  var raf = 0;
+  var lastNow = 0;
+  var renderedFrames = 0;
+  var nextDraw = 0, lastStage = '', lastHold = false;
+
+function createInteraction(canvasOf, paused) {
+  const fx={ state:'IDLE',elapsed:0,speed:1,trail:0,collapse:0,cloud:0,curl:0,
+    nova:-1,armed:true,inside:false,present:false,hold:false };
+  let lastX=0,lastY=0,fresh=true,press=false,dragged=false;
+  let startX,startY,downAt,pending=0,firstX,firstY,clock=0,lastUp=-Infinity;
+  let duration=0,low=1,high=1,from=0,to=0,offset=0;
+  const smooth=x=>(x=Math.max(0,Math.min(1,x)),x*x*(3-2*x));
+  const ease=x=>(x=Math.max(0,Math.min(1,x)),x*x*x*(10+x*(6*x-15)));
+  const area=x=>x*x*x*(1-0.5*x);
+  function stage(name,seconds,speed,trail) {
+    fx.state=name; fx.elapsed=0; pending=0; press=false;
+    duration=seconds; low=fx.speed; high=speed; from=fx.trail; to=trail;
+  }
+  function recover(seconds) { stage('RECOVERY',seconds,1,0); }
+  function hover() {
+    if(!fx.inside) {
+      if(fx.state==='HOVER_CHARGE')
+        stage('CANCELLED_CHARGE_RECOVERY',0.45+1.45*fx.trail,1,0);
+      if(fx.present && fx.state==='IDLE') fx.armed=true;
+    } else if(fx.present && fx.armed && !pending && !press && fx.state==='IDLE') {
+      stage('HOVER_CHARGE',5,12,0.72);
+    }
+  }
+  function leave(exited=false){
+    fx.present=false; press=false; fx.inside=false; hover();
+    if(exited && fx.state==='IDLE') fx.armed=true;
+  }
+  function locate(x,y) {
+    lastX=x; lastY=y;
+    const b=canvasOf().getBoundingClientRect();
+    const u=(x-b.left)*3840/b.width,v=(y-b.top)*2400/b.height;
+    if(!(u>=0 && u<=3840 && v>=0 && v<=2400)) { leave(true); return false; }
+    fx.present=true; fresh=true;
+    const dx=u-2050,dy=v-1090;
+    // Circular in the same tilted, normalized space as the shadow.
+    const qx=(0.995004*dx+0.099833*dy)/518,qy=(-0.099833*dx+0.995004*dy)/432;
+    const r=Math.hypot(qx,qy);
+    fx.inside=r<(fx.inside?0.987:0.944);
+    if(press && Math.hypot(x-startX,y-startY)>6) dragged=true;
+    hover(); return true;
+  }
+  function click(e) {
+    if(fx.state!=='IDLE' || fx.inside || !fx.present) return;
+    if(pending) {
+      if(Math.hypot(e.clientX-firstX,e.clientY-firstY)<14) stage('CLICK_ACCELERATION',0.60,13,0.73);
+    } else { firstX=e.clientX; firstY=e.clientY; pending=0.235; }
+  }
+  const passive={passive:true};
+  window.addEventListener('mousemove',e=>{ if(!paused()) locate(e.clientX,e.clientY); },passive);
+  window.addEventListener('mousedown',e=>{
+    if(paused() || e.button!==0 || !locate(e.clientX,e.clientY) || fx.state!=='IDLE') return;
+    press=true; dragged=false; downAt=clock; startX=e.clientX; startY=e.clientY;
+  },passive);
+  window.addEventListener('mouseup',e=>{
+    if(e.button!==0 || paused()) return;
+    lastUp=clock;
+    const valid=press && locate(e.clientX,e.clientY) && !dragged && clock-downAt<0.7;
+    press=false; if(valid) click(e); hover();
+  },passive);
+  // Support hosts forwarding only a click, without counting a paired up twice.
+  window.addEventListener('click',e=>{
+    if(!paused() && fresh && e.button===0 && clock-lastUp>0.08 && locate(e.clientX,e.clientY)) click(e);
+  },passive);
+  window.addEventListener('mouseout',e=>{ if(!e.relatedTarget && !paused()) leave(true); },passive);
+  window.addEventListener('blur',()=>{ if(!paused()) fx.suspend(); },passive);
+  window.addEventListener('resize',()=>{ if(fx.present && !paused()) locate(lastX,lastY); },passive);
+  function finish() {
+    fx.speed=high; fx.trail=to;
+    switch(fx.state) {
+      case 'CLICK_ACCELERATION': recover(high>10?1.75:1.48); break;
+      case 'HOVER_CHARGE': fx.armed=false; offset=0; stage('SUPERNOVA',1.35,27,0.95); break;
+      case 'SUPERNOVA':
+        if(offset===0) {
+          offset=1.35; stage('SUPERNOVA',1.30,34,1);
+        } else if(offset===1.35) {
+          // Hold both the orbital clock and all procedural uniforms at the apex.
+          // Consume real time even if one frame crosses the entire interval.
+          offset=2.65; fx.hold=true; fx.speed=0; stage('SUPERNOVA',0.085,0,1);
+        } else if(fx.hold) {
+          fx.hold=false; fx.speed=34; stage('SUPERNOVA',2.70,6.4,0.54);
+        } else stage('REASSEMBLY',4.05,2.6,0.22);
+        break;
+      case 'REASSEMBLY': recover(1.35); break;
+      default: stage('IDLE',0,1,0); hover();
+    }
+  }
+  fx.update=function(dt) {
+    clock+=dt;
+    let advance=0,left=dt;
+    // Integrate the cubic speed curve analytically, splitting at each boundary.
+    while(left>1e-10) {
+      if(fx.state==='IDLE') {
+        if(!pending) { advance+=left; break; }
+        const h=Math.min(pending,left);
+        pending-=h; advance+=h; left-=h;
+        if(pending<1e-9) stage('CLICK_ACCELERATION',0.60,8.4,0.45);
+        continue;
+      }
+      const h=Math.min(left,duration-fx.elapsed);
+      const u=fx.elapsed/duration,v=(fx.elapsed+h)/duration;
+      advance+=h*low+(high-low)*duration*(area(v)-area(u));
+      fx.speed=low+(high-low)*smooth(v); fx.trail=from+(to-from)*smooth(v);
+      fx.elapsed+=h; left-=h;
+      if(fx.elapsed>=duration-1e-9) finish();
+    }
+    const t=fx.nova=fx.state==='SUPERNOVA'?offset+(fx.hold?0:fx.elapsed):
+      fx.state==='REASSEMBLY'?5.35+fx.elapsed:-1;
+    // Radiation follows the release clock directly. The massive shell starts
+    // with zero radial speed, gains momentum, then coasts into recapture.
+    fx.collapse=smooth((t-0.69)/1.96)*(1-ease((t-4.92)/4.37));
+    const age=Math.max(0,t-2.65);
+    const travel=age+0.068*Math.expm1(-age/0.068);
+    fx.cloud=-Math.expm1(-1.58*travel)*(1-ease((t-5.04)/3.91));
+    fx.curl=ease((t-2.71)/2.61);
+    return advance;
+  };
+  fx.suspend=function() {
+    // Nothing retained from a prior desktop frame can arm or finish a charge.
+    // An eruption in progress keeps its phase and its leave-to-rearm latch.
+    pending=0; dragged=false; fresh=false; lastUp=clock;
+    leave();
+    lastX=lastY=0;
+  };
+  return fx;
+}
+  const interaction=createInteraction(()=>canvas,()=>stopped || fixed);
+
+  function clamp(x, a, b) { return x < a ? a : (x > b ? b : x); }
+
+  function warn(msg, err) {
+    if (window.console && console.warn) {
+      console.warn('[EventHorizon] ' + msg, err && err.message ? err.message : (err || ''));
+    }
+  }
+
+  function wake() {
+    if (!stopped && !raf && engine) raf = requestAnimationFrame(frame);
+  }
+
+  function sync() {
+    var shouldPause = hidden || away || contextLost || document.hidden === true;
+    if (stopped === shouldPause) return;
+    stopped = shouldPause; nextDraw = 0;
+    if (stopped) {
+      interaction.suspend();
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0;
+      lastNow = 0;
+    } else {
+      lastNow = 0;
+      wake();
+    }
+  }
+
+  function replaceCanvas() {
+    var fresh = document.createElement('canvas');
+    fresh.id = 'horizon';
+    fresh.width = W;
+    fresh.height = H;
+    if (canvas && canvas.parentNode) canvas.parentNode.replaceChild(fresh, canvas);
+    canvas = fresh;
+  }
+
+  // Swap to the reduced-density Canvas 2D renderer. Used at startup when
+  // WebGL2 is unavailable and after a fatal GL error or failed restore.
+  function useFallback(reason) {
+    if (mode === 'canvas2d') return true;
+    if (reason) warn(reason);
+    if (engine) {
+      try { engine.dispose(); } catch (e) { /* context may already be gone */ }
+      engine = null;
+    }
+    replaceCanvas();
+    if (!window.EventHorizonFallback || typeof window.EventHorizonFallback.create !== 'function') {
+      mode = 'none';
+      return false;
+    }
+    engine = window.EventHorizonFallback.create(canvas, {
+      density: fallbackDensity,
+      backdropDensity: fallbackBackdropDensity
+    });
+    mode = 'canvas2d';
+    rendererName = String((engine.stats && engine.stats.engine) || engine.kind || 'canvas2d');
+    contextLost = false;
+    lastNow = 0;
+    sync();
+    wake();
+    return true;
+  }
+
+  function frame(nowMs) {
+    raf = 0;
+    if (stopped || !engine) return;
+    if (lastNow === 0) lastNow = nowMs;
+    var dt = (nowMs - lastNow) / 1000;
+    lastNow = nowMs;
+    if (!(dt > 0)) dt = 0;
+    // A suspended host can resume without a visibility event.
+    if (dt > 0.5) { interaction.suspend(); dt = 0; }
+    if (!fixed) {
+      simTime += interaction.update(dt);
+      if (simTime >= PERIOD) simTime -= PERIOD;
+    }
+    try {
+      if (!fixed && mode === 'webgl2') {
+        if (interaction.state === lastStage && lastHold === interaction.hold &&
+            nowMs + 0.75 < nextDraw) { wake(); return; }
+        nextDraw = (nextDraw > 0 && Math.abs(nowMs-nextDraw) < 8.0 ?
+                    nextDraw : nowMs) + 1000/60;
+        lastStage = interaction.state;
+        lastHold = interaction.hold;
+      }
+      var drawn = engine.render(simTime,interaction);
+      if (drawn !== false) renderedFrames++;
+    } catch (err) {
+      contextLost = true;
+      try {
+        if (!useFallback('Render error; switching to Canvas 2D fallback.', err)) stopped = true;
+      } catch (err2) {
+        if (window.console && console.error) console.error('[EventHorizon] Fallback failed.', err2);
+        stopped = true;
+      }
+      return;
+    }
+    wake();
+  }
+
+  function onContextLost() {
+    contextLost = true;
+    sync();
+  }
+
+  function onContextRestored() {
+    contextLost = false;
+    lastNow = 0;
+    sync();
+  }
+
+  function onContextError(err) {
+    contextLost = true;
+    try {
+      if (!useFallback('WebGL context restore failed; switching to Canvas 2D fallback.', err)) {
+        stopped = true;
+      }
+    } catch (err2) {
+      if (window.console && console.error) console.error('[EventHorizon] Fallback failed.', err2);
+      sync();
+    }
+  }
+
+  window.livelyWallpaperPlaybackChanged = function (data) {
+    try {
+      var payload = (typeof data === 'string') ? JSON.parse(data) : data;
+      if (payload && typeof payload === 'object' && 'IsPaused' in payload) {
+        hidden = payload.IsPaused === true || payload.IsPaused === 'true';
+      }
+    } catch (err) {
+      // Keep the previous pause state if a malformed payload arrives.
+    }
+    sync();
+  };
+
+  document.addEventListener('visibilitychange', sync, false);
+  window.addEventListener('pagehide', function () { away = true; sync(); }, false);
+  window.addEventListener('pageshow', function () { away = false; sync(); }, false);
+
+  if (!forceFallback) {
+    try {
+      if (!window.EventHorizonGL || typeof window.EventHorizonGL.create !== 'function') {
+        throw new Error('WebGL2 engine unavailable');
+      }
+      engine = window.EventHorizonGL.create(canvas, {
+        density: glDensity,
+        onContextLost: onContextLost,
+        onContextRestored: onContextRestored,
+        onError: onContextError
+      });
+      mode = 'webgl2';
+      rendererName = (engine.stats && engine.stats.renderer) ? String(engine.stats.renderer) : 'WebGL2';
+    } catch (err) {
+      engine = null;
+      mode = 'none';
+      warn('WebGL2 path unavailable; using Canvas 2D fallback.', err);
+    }
+  }
+
+  if (!engine) {
+    try {
+      if (!useFallback('Starting Canvas 2D fallback.')) {
+        if (window.console && console.error) console.error('[EventHorizon] No renderer available.');
+      }
+    } catch (err) {
+      mode = 'none';
+      if (window.console && console.error) console.error('[EventHorizon] No renderer available.', err);
+    }
+  }
+
+  // Start: sync catches an initially hidden document; otherwise schedule RAF.
+  sync();
+  if (!stopped) wake();
+
+  window.__eventHorizonGetState = function () {
+    var st = engine && engine.stats ? engine.stats : null;
+    return {
+      mode: mode,
+      paused: stopped,
+      time: simTime,
+      fixedTime: fixed,
+      interaction: interaction.state, phaseSeconds: interaction.elapsed,
+      speed: interaction.speed, trail: interaction.trail,
+      present: interaction.present, hitstop: interaction.hold,
+      collapse: interaction.collapse, cloud: interaction.cloud,
+      nova: interaction.nova, armed: interaction.armed, inside: interaction.inside,
+      renderedFrames: renderedFrames,
+      contextLost: contextLost,
+      width: W,
+      height: H,
+      renderer: rendererName,
+      density: mode === 'canvas2d' ? fallbackDensity : glDensity,
+      backdropWidth: st && typeof st.backdropWidth === 'number' ? st.backdropWidth : 0,
+      backdropHeight: st && typeof st.backdropHeight === 'number' ? st.backdropHeight : 0,
+      points: st && typeof st.points === 'number' ? st.points : 0,
+      streaks: st && typeof st.streaks === 'number' ? st.streaks : 0,
+      instances: st && typeof st.instances === 'number' ? st.instances : 0,
+      drawsPerFrame: st && typeof st.drawsPerFrame === 'number' ? st.drawsPerFrame : 0
+    };
+  };
+
+  window.__eventHorizonSetTime = function (seconds) {
+    if (typeof seconds === 'number' && isFinite(seconds)) {
+      simTime = ((seconds % PERIOD) + PERIOD) % PERIOD;
+      fixed = true;
+      lastNow = 0;
+      sync();
+      wake();
+    }
+    return simTime;
+  };
+
+  window.EventHorizon = {
+    period: PERIOD,
+    width: W,
+    height: H,
+    getState: window.__eventHorizonGetState,
+    setTime: window.__eventHorizonSetTime
+  };
+})();
+
+</script>
+</body>
+</html>

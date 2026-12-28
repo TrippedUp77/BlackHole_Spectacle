@@ -1,0 +1,12 @@
+{
+  "AppVersion": "2.8.1.0",
+  "Title": "Event Horizon - Cinematic Impact (HTML 60)",
+  "Desc": "Silver dust orbits a dark horizon. Click once or twice to accelerate the disk. Hover in the shadow for five seconds to trigger collapse, detonation and reassembly.",
+  "Author": "TrippedUp77",
+  "License": "MIT",
+  "Type": 1,
+  "FileName": "EventHorizon.html",
+  "Thumbnail": "thumbnail.jpg",
+  "IsAbsolutePath": false,
+  "Arguments": "--pause-event true"
+}
