@@ -2,7 +2,11 @@
 
 **Event Horizon — Cinematic Impact**
 
-![Event Horizon procedural monochrome black-hole wallpaper](assets/thumbnail.jpg)
+![Hardware-rendered Event Horizon animation preview](https://github.com/TrippedUp77/BlackHole_Spectacle/releases/download/v1.0.0-rc.1/BlackHole_Spectacle-Hardware-Preview.gif)
+
+[Download animated GIF](https://github.com/TrippedUp77/BlackHole_Spectacle/releases/download/v1.0.0-rc.1/BlackHole_Spectacle-Hardware-Preview.gif) | [Verified preview contact sheet](assets/preview-contact.png) | [Static thumbnail](assets/thumbnail.jpg)
+
+Actual released WebGL2 renderer on Intel Arc hardware; 273 frames, 17.06 seconds, 800 x 500. Hover charge condensed 2x in this preview only.
 
 A 4K procedural black-hole wallpaper: an asymmetric luminous accretion streak, counterclockwise dust and orbital filaments, with a five-second charge that detonates into a monochrome cinematic supernova and smoothly reforms. No video playback, no cursor-generated black hole. Two implementations of the same design: native Rust/DX12 and optimized HTML/WebGL2.
 

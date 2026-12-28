@@ -1,0 +1,83 @@
+{
+  "filename": "BlackHole_Spectacle-Hardware-Preview.gif",
+  "size": [
+    800,
+    500
+  ],
+  "decoded_frames": 273,
+  "duration_ms": 17060,
+  "bytes": 31550258,
+  "sha256": "b6baeaa3acf882f357237383f47fdcd898de00e1b9fa0372ac1ce8b4e621e05b",
+  "source_sha256": "0e233bc97d1de317123196105729a287820aa24f772d3f8f4e4a74dfcd2e0f9b",
+  "source_resolution": "3840x2400",
+  "gpu": "ANGLE (Intel, Intel(R) Arc(TM) 140V GPU (16GB) (0x000064A0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  "phases": [
+    "IDLE",
+    "HOVER_CHARGE",
+    "SUPERNOVA",
+    "REASSEMBLY",
+    "RECOVERY"
+  ],
+  "final_phase": "IDLE",
+  "impact_hitstop_observed": true,
+  "preview_charge": "2x condensed only; full cinematic and recovery playback",
+  "sample_decoded_comparison": [
+    {
+      "source_frame": 0,
+      "decoded_frame": 0,
+      "phase": "IDLE",
+      "time": 0,
+      "mae": 0.7350075
+    },
+    {
+      "source_frame": 24,
+      "decoded_frame": 24,
+      "phase": "HOVER_CHARGE",
+      "time": 1.5,
+      "mae": 0.7377975
+    },
+    {
+      "source_frame": 55,
+      "decoded_frame": 55,
+      "phase": "HOVER_CHARGE",
+      "time": 5.375,
+      "mae": 0.8436775
+    },
+    {
+      "source_frame": 107,
+      "decoded_frame": 107,
+      "phase": "SUPERNOVA",
+      "time": 9.1875,
+      "mae": 0.1113125
+    },
+    {
+      "source_frame": 108,
+      "decoded_frame": 108,
+      "phase": "SUPERNOVA",
+      "time": 9.25,
+      "mae": 1.6874225
+    },
+    {
+      "source_frame": 145,
+      "decoded_frame": 145,
+      "phase": "SUPERNOVA",
+      "time": 11.5625,
+      "mae": 1.571135
+    },
+    {
+      "source_frame": 224,
+      "decoded_frame": 224,
+      "phase": "RECOVERY",
+      "time": 16.5,
+      "mae": 0.7643025
+    },
+    {
+      "source_frame": 272,
+      "decoded_frame": 272,
+      "phase": "IDLE",
+      "time": 19.5,
+      "mae": 0.75567
+    }
+  ],
+  "source_chroma_max": 0
+}
